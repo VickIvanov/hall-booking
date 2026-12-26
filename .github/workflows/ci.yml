@@ -19,11 +19,11 @@ jobs:
           POSTGRES_USER: hb
           POSTGRES_PASSWORD: hb
           POSTGRES_DB: hb
-        ports: ['5433:5432']
+        ports: ['5434:5432']
         options: >-
           --health-cmd "pg_isready -U hb -d hb" --health-interval 2s --health-timeout 3s --health-retries 30
     env:
-      TEST_DATABASE_ADMIN_URL: postgres://hb:hb@localhost:5433/postgres
+      TEST_DATABASE_ADMIN_URL: postgres://hb:hb@localhost:5434/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
