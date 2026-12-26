@@ -113,6 +113,17 @@ describe('CalendarPage', () => {
     expect(within(block).getByText('Оплачено')).toBeInTheDocument();
   });
 
+  it('«+ Бронирование» opens a fresh form with a neutral hint, not an orange warning', async () => {
+    setup();
+    const user = userEvent.setup();
+    await screen.findByTestId('day-grid');
+    await user.click(screen.getByRole('button', { name: 'Бронирование' }));
+    const dialog = await screen.findByRole('dialog');
+    const hint = await within(dialog).findByTestId('slot-problem');
+    expect(hint).toHaveTextContent('Выберите время начала');
+    expect(hint).toHaveAttribute('data-severity', 'hint');
+  });
+
   it('shows a clear message when the slot was taken concurrently (409 SLOT_TAKEN)', async () => {
     setup([], {
       [`POST ${apiPaths.bookings(BID)}`]: () => apiError(409, 'SLOT_TAKEN', 'Это время уже занято'),
@@ -141,7 +152,15 @@ describe('CalendarPage', () => {
     expect(within(drawer).getByText('Ожидает подтверждения')).toBeInTheDocument();
     expect(within(drawer).getByText('+79991234567')).toBeInTheDocument();
 
+    // Nothing was paid yet → «Возврат» is disabled and clicking it sends nothing.
+    const refund = within(drawer).getByRole('radio', { name: 'Возврат' });
+    expect(refund).toBeDisabled();
+    await user.click(within(drawer).getByText('Возврат'));
+    expect(api.callsTo('PATCH', apiPaths.bookingPaymentStatus(BID, b.id))).toHaveLength(0);
+
     await user.click(within(drawer).getByText('Оплачено'));
+    // Once paid, a refund can be recorded.
+    await waitFor(() => expect(within(drawer).getByRole('radio', { name: 'Возврат' })).toBeEnabled());
     await waitFor(() =>
       expect(api.callsTo('PATCH', apiPaths.bookingPaymentStatus(BID, b.id))).toHaveLength(1),
     );

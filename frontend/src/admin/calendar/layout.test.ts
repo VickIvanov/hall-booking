@@ -11,6 +11,7 @@ import {
   layoutBookings,
   localMinutesToIso,
   openRangesFor,
+  openRangesAcrossMidnight,
   startOptions,
 } from './layout';
 import { dayRange } from './dayRange';
@@ -191,5 +192,30 @@ describe('durationOptions / startOptions', () => {
     expect(formatDuration(90)).toBe('1 ч 30 мин');
     expect(formatDuration(120)).toBe('2 ч');
     expect(formatDuration(45)).toBe('45 мин');
+  });
+});
+
+describe('openRangesAcrossMidnight', () => {
+  it('appends the next day 00:00 interval at +1440 when the day runs until 24:00', () => {
+    const h = {
+      working_hours: [
+        { weekday: 2, opens_at: '18:00', closes_at: '24:00' },
+        { weekday: 3, opens_at: '00:00', closes_at: '03:00' },
+        { weekday: 3, opens_at: '10:00', closes_at: '20:00' },
+      ],
+    };
+    expect(openRangesAcrossMidnight(h, '2030-01-08')).toEqual([{ start: 1080, end: 1620 }]);
+    expect(
+      durationOptions(
+        { min_duration_min: 60, slot_step_min: 60 },
+        1380,
+        openRangesAcrossMidnight(h, '2030-01-08'),
+      ),
+    ).toEqual([60, 120, 180, 240]);
+    // Wednesday itself closes at 20:00 → nothing appended
+    expect(openRangesAcrossMidnight(h, '2030-01-09')).toEqual([
+      { start: 0, end: 180 },
+      { start: 600, end: 1200 },
+    ]);
   });
 });

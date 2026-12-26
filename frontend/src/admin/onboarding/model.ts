@@ -51,15 +51,24 @@ export function validateBusinessStep(name: string, slug: string): { name?: strin
   return errors;
 }
 
-export function validateHallsStep(halls: readonly DraftHall[]): (string | null)[] {
+export interface HallRowErrors {
+  name?: string;
+  price?: string;
+}
+
+/** Per-row, per-field errors of the halls step (shown on the matching input). */
+export function validateHallsStep(halls: readonly DraftHall[]): HallRowErrors[] {
   const names = halls.map((h) => h.name.trim().toLowerCase());
   return halls.map((h, i) => {
-    if (!h.name.trim()) return 'Введите название зала';
-    if (h.price === null) return 'Укажите цену';
-    if (names.indexOf(names[i]!) !== i) return 'Залы с одинаковым названием';
-    return null;
+    const errors: HallRowErrors = {};
+    if (!h.name.trim()) errors.name = 'Введите название зала';
+    else if (names.indexOf(names[i]!) !== i) errors.name = 'Залы с одинаковым названием';
+    if (h.price === null) errors.price = 'Укажите цену';
+    return errors;
   });
 }
+
+export const hallsStepValid = (errors: readonly HallRowErrors[]) => errors.every((e) => !e.name && !e.price);
 
 export function hallBodies(halls: readonly DraftHall[], schedule: WeekSchedule): CreateHallBody[] {
   if (scheduleHasErrors(schedule)) throw new Error('Invalid schedule');

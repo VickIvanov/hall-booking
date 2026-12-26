@@ -1,4 +1,5 @@
 import { DateTime } from 'luxon';
+import { sql } from 'kysely';
 import type { AnalyticsMetrics, AnalyticsResponse, WorkingHoursInterval } from '@hb/shared';
 import type { DbOrTrx } from '../../db/index';
 import { errors } from '../../lib/errors';
@@ -26,6 +27,8 @@ interface Acc {
   paid_revenue: number;
   bookings_count: number;
   cancelled_count: number;
+  refund_due: number;
+  refund_due_count: number;
   booked_minutes: number;
   open_minutes: number;
 }
@@ -35,6 +38,8 @@ const emptyAcc = (): Acc => ({
   paid_revenue: 0,
   bookings_count: 0,
   cancelled_count: 0,
+  refund_due: 0,
+  refund_due_count: 0,
   booked_minutes: 0,
   open_minutes: 0,
 });
@@ -93,38 +98,31 @@ export function openMinutesOn(
   return total;
 }
 
-/**
- * Pure aggregation (unit-testable). Rules:
- *  - revenue / paid_revenue / bookings_count / cancelled_count: attributed to the booking's local start date;
- *    revenue counts non-cancelled bookings, paid_revenue those with payment_status = 'paid'.
- *  - booked_minutes: minutes of non-cancelled bookings inside each local day (a booking across midnight is split).
- *  - open_minutes: working hours of every listed hall on every day of the period.
- *  - utilization = booked / open (0 when nothing was open), capped at 1.
- */
-export function computeAnalytics(input: {
-  from: string;
-  to: string;
-  timezone: string;
-  halls: readonly AnalyticsHall[];
-  bookings: readonly AnalyticsBooking[];
-}): AnalyticsResponse {
-  const { from, to, timezone } = input;
-  const { dates, bounds } = localDays(from, to, timezone);
-  const periodStart = bounds[0]!;
-  const periodEnd = bounds[bounds.length - 1]!;
+/** Booking metrics of one hall on one local day (index into the period's dates). */
+export interface AnalyticsCell extends Partial<Omit<Acc, 'open_minutes'>> {
+  hall_id: string;
+  day: number;
+}
 
-  const hallAcc = new Map(input.halls.map((h) => [h.id, emptyAcc()]));
-  const dayAcc = dates.map(() => emptyAcc());
-  const cell = (hallId: string, dayIdx: number, delta: Partial<Acc>) => {
-    const h = hallAcc.get(hallId);
-    if (!h) return;
-    add(h, delta);
-    add(dayAcc[dayIdx]!, delta);
-  };
+/**
+ * Booking metrics per (hall, local day). Rules:
+ *  - revenue / paid_revenue / bookings_count / cancelled_count / refund_due: attributed to the booking's local start
+ *    date; revenue counts non-cancelled bookings, paid_revenue those with payment_status = 'paid'; a cancelled
+ *    booking still marked paid is money to return (refund_due), not revenue.
+ *  - booked_minutes: minutes of non-cancelled bookings inside each local day (a booking across midnight is split).
+ * Reference implementation of the SQL aggregation in businessAnalytics (kept in sync by tests).
+ */
+export function bookingCells(
+  bounds: readonly number[],
+  bookings: readonly AnalyticsBooking[],
+): AnalyticsCell[] {
+  const days = bounds.length - 1;
+  const periodStart = bounds[0]!;
+  const periodEnd = bounds[days]!;
   /** Index of the local day containing ms (clamped to the period); binary search over midnights. */
   const dayIndexOf = (ms: number) => {
     let lo = 0;
-    let hi = dates.length - 1;
+    let hi = days - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
       if (bounds[mid]! <= ms) lo = mid;
@@ -132,32 +130,68 @@ export function computeAnalytics(input: {
     }
     return lo;
   };
+  const cells: AnalyticsCell[] = [];
+  for (const b of bookings) {
+    const start = b.starts_at.getTime();
+    const end = b.ends_at.getTime();
+    if (start >= periodStart && start < periodEnd) {
+      const day = dayIndexOf(start);
+      if (b.status !== 'cancelled') {
+        cells.push({
+          hall_id: b.hall_id,
+          day,
+          bookings_count: 1,
+          revenue: b.total_price,
+          paid_revenue: b.payment_status === 'paid' ? b.total_price : 0,
+        });
+      } else {
+        const refund = b.payment_status === 'paid';
+        cells.push({
+          hall_id: b.hall_id,
+          day,
+          cancelled_count: 1,
+          refund_due: refund ? b.total_price : 0,
+          refund_due_count: refund ? 1 : 0,
+        });
+      }
+    }
+    if (b.status === 'cancelled') continue;
+    for (let day = dayIndexOf(start); day < days && bounds[day]! < end; day += 1) {
+      const overlap = Math.min(end, bounds[day + 1]!) - Math.max(start, bounds[day]!);
+      if (overlap > 0) cells.push({ hall_id: b.hall_id, day, booked_minutes: overlap / 60_000 });
+    }
+  }
+  return cells;
+}
+
+/**
+ * Assembles the response from booking cells plus open minutes (working hours of every listed hall on every day of
+ * the period); utilization = booked / open (0 when nothing was open), capped at 1. Cells of unlisted halls are ignored.
+ */
+export function assembleAnalytics(input: {
+  from: string;
+  to: string;
+  timezone: string;
+  halls: readonly AnalyticsHall[];
+  cells: readonly AnalyticsCell[];
+}): AnalyticsResponse {
+  const { from, to, timezone } = input;
+  const { dates } = localDays(from, to, timezone);
+  const hallAcc = new Map(input.halls.map((h) => [h.id, emptyAcc()]));
+  const dayAcc = dates.map(() => emptyAcc());
+  const cell = (hallId: string, dayIdx: number, delta: Partial<Acc>) => {
+    const h = hallAcc.get(hallId);
+    if (!h || !dayAcc[dayIdx]) return;
+    add(h, delta);
+    add(dayAcc[dayIdx], delta);
+  };
 
   for (const hall of input.halls) {
     dates.forEach((date, idx) => {
       cell(hall.id, idx, { open_minutes: openMinutesOn(date, timezone, hall.working_hours) });
     });
   }
-
-  for (const b of input.bookings) {
-    const start = b.starts_at.getTime();
-    const end = b.ends_at.getTime();
-    if (start >= periodStart && start < periodEnd) {
-      const idx = dayIndexOf(start);
-      if (b.status === 'cancelled') cell(b.hall_id, idx, { cancelled_count: 1 });
-      else
-        cell(b.hall_id, idx, {
-          bookings_count: 1,
-          revenue: b.total_price,
-          paid_revenue: b.payment_status === 'paid' ? b.total_price : 0,
-        });
-    }
-    if (b.status === 'cancelled') continue;
-    for (let idx = dayIndexOf(start); idx < dates.length && bounds[idx]! < end; idx += 1) {
-      const overlap = Math.min(end, bounds[idx + 1]!) - Math.max(start, bounds[idx]!);
-      if (overlap > 0) cell(b.hall_id, idx, { booked_minutes: overlap / 60_000 });
-    }
-  }
+  for (const { hall_id, day, ...delta } of input.cells) cell(hall_id, day, delta);
 
   const totals = emptyAcc();
   for (const acc of hallAcc.values()) add(totals, acc);
@@ -172,25 +206,80 @@ export function computeAnalytics(input: {
   };
 }
 
-/** Loads halls (active ones + inactive ones that have bookings in the period) and bookings, then aggregates. */
+/** Pure aggregation over loaded bookings (unit-testable reference of businessAnalytics). */
+export function computeAnalytics(input: {
+  from: string;
+  to: string;
+  timezone: string;
+  halls: readonly AnalyticsHall[];
+  bookings: readonly AnalyticsBooking[];
+}): AnalyticsResponse {
+  const { bounds } = localDays(input.from, input.to, input.timezone);
+  return assembleAnalytics({ ...input, cells: bookingCells(bounds, input.bookings) });
+}
+
+/**
+ * Booking metrics are aggregated in Postgres (GROUP BY hall and local day; booked minutes by range intersection with
+ * the local days of the period), so a long period of a large tenant never loads its bookings into the API process.
+ */
+async function sqlBookingCells(
+  db: DbOrTrx,
+  businessId: string,
+  timezone: string,
+  from: string,
+  days: number,
+): Promise<AnalyticsCell[]> {
+  const { rows } = await sql<{
+    day: number;
+    hall_id: string;
+    revenue: string;
+    paid_revenue: string;
+    bookings_count: string;
+    cancelled_count: string;
+    refund_due: string;
+    refund_due_count: string;
+    booked_minutes: string;
+  }>`
+    with days as (
+      select (i - 1)::int as day,
+             (${from}::date + (i - 1))::timestamp at time zone ${timezone} as lo,
+             (${from}::date + i)::timestamp at time zone ${timezone} as hi
+      from generate_series(1, ${days}::int) as i
+    )
+    select d.day, b.hall_id,
+      coalesce(sum(b.total_price) filter (where b.status <> 'cancelled' and b.starts_at >= d.lo and b.starts_at < d.hi), 0) as revenue,
+      coalesce(sum(b.total_price) filter (where b.status <> 'cancelled' and b.payment_status = 'paid' and b.starts_at >= d.lo and b.starts_at < d.hi), 0) as paid_revenue,
+      count(*) filter (where b.status <> 'cancelled' and b.starts_at >= d.lo and b.starts_at < d.hi) as bookings_count,
+      count(*) filter (where b.status = 'cancelled' and b.starts_at >= d.lo and b.starts_at < d.hi) as cancelled_count,
+      coalesce(sum(b.total_price) filter (where b.status = 'cancelled' and b.payment_status = 'paid' and b.starts_at >= d.lo and b.starts_at < d.hi), 0) as refund_due,
+      count(*) filter (where b.status = 'cancelled' and b.payment_status = 'paid' and b.starts_at >= d.lo and b.starts_at < d.hi) as refund_due_count,
+      coalesce(sum(extract(epoch from (least(b.ends_at, d.hi) - greatest(b.starts_at, d.lo))) / 60) filter (where b.status <> 'cancelled'), 0) as booked_minutes
+    from days d
+    join bookings b on b.business_id = ${businessId} and b.starts_at < d.hi and b.ends_at > d.lo
+    group by d.day, b.hall_id`.execute(db);
+  return rows.map((r) => ({
+    hall_id: r.hall_id,
+    day: Number(r.day),
+    revenue: Number(r.revenue),
+    paid_revenue: Number(r.paid_revenue),
+    bookings_count: Number(r.bookings_count),
+    cancelled_count: Number(r.cancelled_count),
+    refund_due: Number(r.refund_due),
+    refund_due_count: Number(r.refund_due_count),
+    booked_minutes: Number(r.booked_minutes),
+  }));
+}
+
+/** Loads halls (active ones + inactive ones that have bookings in the period) and aggregates (see sqlBookingCells). */
 export async function businessAnalytics(
   db: DbOrTrx,
   business: { id: string; timezone: string },
   from: string,
   to: string,
 ): Promise<AnalyticsResponse> {
-  const { bounds } = localDays(from, to, business.timezone);
-  const periodStart = new Date(bounds[0]!);
-  const periodEnd = new Date(bounds[bounds.length - 1]!);
-
-  const bookings = await db
-    .selectFrom('bookings')
-    .select(['hall_id', 'starts_at', 'ends_at', 'status', 'payment_status', 'total_price'])
-    .where('business_id', '=', business.id)
-    .where('starts_at', '<', periodEnd)
-    .where('ends_at', '>', periodStart)
-    .execute();
-  const bookedHallIds = [...new Set(bookings.map((b) => b.hall_id))];
+  const { dates } = localDays(from, to, business.timezone);
+  const cells = await sqlBookingCells(db, business.id, business.timezone, from, dates.length);
+  const bookedHallIds = [...new Set(cells.map((c) => c.hall_id))];
 
   const halls = await db
     .selectFrom('halls')
@@ -210,11 +299,11 @@ export async function businessAnalytics(
     halls.map((h) => h.id),
   );
 
-  return computeAnalytics({
+  return assembleAnalytics({
     from,
     to,
     timezone: business.timezone,
     halls: halls.map((h) => ({ ...h, working_hours: hours.get(h.id) ?? [] })),
-    bookings,
+    cells,
   });
 }

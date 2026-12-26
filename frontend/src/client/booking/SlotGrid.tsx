@@ -1,9 +1,17 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Box, Group, Stack, Text, UnstyledButton } from '@mantine/core';
 import type { AvailabilitySlot, TimeInterval } from '@hb/shared';
 import { dayjs } from '../../lib/dayjs';
 import { formatRub, formatTime } from '../../lib/format';
-import { resolveSelection, slotStates, type Selection, type SlotRules, type SlotState } from './slots';
+import { ignoredTapMessage, overlapsAny } from './slotMessages';
+import {
+  ignoredTapReason,
+  resolveSelection,
+  slotStates,
+  type Selection,
+  type SlotRules,
+  type SlotState,
+} from './slots';
 import classes from './booking.module.css';
 
 interface SlotGridProps {
@@ -13,15 +21,10 @@ interface SlotGridProps {
   timezone: string;
   /** Busy intervals: unavailable slots overlapping them read «занято», others (past/closed) «недоступно». */
   busy?: readonly TimeInterval[];
+  /** Index of the first slot of the following night (after midnight), when the grid continues into it. */
+  nightFrom?: number;
   onSlotClick(index: number): void;
 }
-
-const overlapsAny = (slot: AvailabilitySlot, busy: readonly TimeInterval[]) =>
-  busy.some(
-    (b) =>
-      Date.parse(b.starts_at) < Date.parse(slot.ends_at) &&
-      Date.parse(slot.starts_at) < Date.parse(b.ends_at),
-  );
 
 const PARTS = [
   { title: 'Утро', until: 12 },
@@ -37,19 +40,39 @@ const STATE_LABEL: Record<SlotState, string> = {
 };
 
 /** Availability grid of one hall for one day: tap a start, tap again later to extend. */
-export function SlotGrid({ slots, rules, selection, timezone, busy = [], onSlotClick }: SlotGridProps) {
+export function SlotGrid({
+  slots,
+  rules,
+  selection,
+  timezone,
+  busy = [],
+  nightFrom,
+  onSlotClick,
+}: SlotGridProps) {
   const states = useMemo(() => slotStates(slots, selection, rules), [slots, selection, rules]);
   const resolved = resolveSelection(slots, selection, rules);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const groups = useMemo(() => {
     const result = PARTS.map((p) => ({ title: p.title, indexes: [] as number[] }));
+    const night = { title: 'После полуночи (следующий день)', indexes: [] as number[] };
     slots.forEach((s, i) => {
+      if (nightFrom !== undefined && i >= nightFrom) {
+        night.indexes.push(i);
+        return;
+      }
       const hour = dayjs(s.starts_at).tz(timezone).hour();
       const part = PARTS.findIndex((p) => hour < p.until);
       result[part === -1 ? PARTS.length - 1 : part]!.indexes.push(i);
     });
-    return result.filter((g) => g.indexes.length > 0);
-  }, [slots, timezone]);
+    return [...result, night].filter((g) => g.indexes.length > 0);
+  }, [slots, timezone, nightFrom]);
+
+  const click = (i: number) => {
+    const reason = ignoredTapReason(slots, selection, i, rules);
+    setNotice(reason ? ignoredTapMessage(reason, slots[i]!, rules, timezone, busy) : null);
+    onSlotClick(i);
+  };
 
   return (
     <Stack gap="md">
@@ -77,7 +100,7 @@ export function SlotGrid({ slots, rules, selection, timezone, busy = [], onSlotC
                   disabled={state === 'unavailable'}
                   aria-pressed={state === 'selected'}
                   aria-label={`${time}, ${stateLabel}, ${formatRub(slot.price_per_hour)} в час`}
-                  onClick={() => onSlotClick(i)}
+                  onClick={() => click(i)}
                 >
                   <div className={classes.slotTime}>{time}</div>
                   <div className={classes.slotPrice}>
@@ -89,8 +112,14 @@ export function SlotGrid({ slots, rules, selection, timezone, busy = [], onSlotC
           </div>
         </Box>
       ))}
+      {notice && (
+        <Text size="sm" c="orange.8" role="status" data-testid="slot-notice">
+          {notice}
+        </Text>
+      )}
       <Group gap="md" wrap="wrap">
         <LegendItem kind="free" label="Свободно" />
+        {states.includes('tail') && <LegendItem kind="tail" label="Только окончание" />}
         <LegendItem kind="selected" label="Выбрано" />
         <LegendItem kind="unavailable" label="Занято / недоступно" />
         <Text size="xs" c="dimmed">

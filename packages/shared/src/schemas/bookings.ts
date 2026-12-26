@@ -36,6 +36,11 @@ export const BookingDto = z.object({
   cancelled_at: IsoDateTime.nullable(),
   cancel_reason: z.string().nullable(),
   cancelled_by: CancelledBy.nullable(),
+  /**
+   * Cancelled while paid: the money was collected and must be returned (set payment_status = refunded once done).
+   * Always present in responses.
+   */
+  refund_due: z.boolean().optional(),
   created_at: IsoDateTime,
   updated_at: IsoDateTime,
 });
@@ -48,6 +53,11 @@ export const BookingListQuery = z.object({
   to: IsoDateTime,
   hall_id: Uuid.optional(),
   include_cancelled: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+  /** Only cancelled bookings that are still paid (refunds to make); implies include_cancelled. */
+  refund_due: z
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
     .optional(),

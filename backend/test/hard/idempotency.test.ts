@@ -159,7 +159,7 @@ describe('Idempotency-Key', () => {
     const r1 = await post(body, key1);
     expect(r1.statusCode).toBe(409);
     expect(errCode(r1)).toBe('SLOT_TAKEN');
-    const cancel = await patch(blocker.id, { status: 'cancelled' });
+    const cancel = await patch(blocker.id, { version: blocker.version, status: 'cancelled' });
     expect(cancel.statusCode).toBe(200);
     const r2 = await post(body, key1);
     expect(r2.statusCode).toBe(409);

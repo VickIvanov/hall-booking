@@ -364,6 +364,7 @@ test('dead delivery (attempts exhausted) is retried manually from the deliveries
   test.skip(process.env.E2E_FAST_RETRIES !== '1', 'needs the e2e stack (scripts/e2e-stack.sh)');
   test.setTimeout(120_000);
   await mock.inject({ method: 'POST', url: '/api/config', payload: { fail_next: 1000, fail_status: 500 } });
+  const failuresBefore = mock.state.stats.injected_failures;
   const booking = await createBooking('20:00', '21:00');
 
   await expect
@@ -376,10 +377,9 @@ test('dead delivery (attempts exhausted) is retried manually from the deliveries
   expect(last.attempts).toBe(3);
   expect(last.last_status_code).toBe(500);
   expect(last.next_attempt_at).toBeNull();
-  // Dead means no more automatic attempts.
-  const injected = mock.state.stats.injected_failures;
-  await page.waitForTimeout(3_000);
-  expect(mock.state.stats.injected_failures).toBe(injected);
+  // Dead means no more automatic attempts: nothing is scheduled (next_attempt_at null above) and the CRM received
+  // exactly the counted attempts — no condition-free sleep needed.
+  expect(mock.state.stats.injected_failures - failuresBefore).toBe(last.attempts);
   expect(mockEventsOf(booking.id)).toHaveLength(0);
 
   // CRM is healthy again; the admin retries the dead letter from the UI.

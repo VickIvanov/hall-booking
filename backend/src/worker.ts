@@ -34,7 +34,7 @@ export interface WorkerDeps {
   now?: () => Date;
   /** Injectable jitter source (tests). */
   random?: () => number;
-  /** Deliveries attempted concurrently per tick. */
+  /** Deliveries attempted concurrently (per tick in tick(); pool size in start()). */
   batchSize?: number;
   /** DNS for the send-time SSRF check (tests). */
   resolveHost?: ResolveHost;
@@ -62,6 +62,8 @@ export function createWorker(deps: WorkerDeps): Worker {
   let timer: NodeJS.Timeout | null = null;
   let running: Promise<unknown> | null = null;
   let stopped = false;
+  /** Attempts in flight in the continuous (start()) mode. */
+  const inflight = new Set<Promise<void>>();
 
   const now = deps.now ?? (() => new Date());
   const batchSize = deps.batchSize ?? 20;
@@ -69,44 +71,77 @@ export function createWorker(deps: WorkerDeps): Worker {
     db: deps.db,
     config: deps.config,
     logger: deps.logger,
-    fetch: deps.fetch ?? globalThis.fetch,
+    fetch: deps.fetch,
     now,
     random: deps.random,
     resolveHost: deps.resolveHost,
   };
   let lastPurge = 0;
 
-  async function tick(): Promise<TickResult> {
-    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0, lost: 0 };
-    // Drain the outbox (bounded) so fresh events are delivered in the same tick.
+  async function dispatch(result: TickResult): Promise<void> {
+    // Drain the outbox (bounded) so fresh events are delivered in the same pass.
     for (let i = 0; i < 10; i += 1) {
       const n = await dispatchOutbox(deps.db, now());
       result.dispatched += n;
       if (n === 0) break;
     }
-    const claimed = await claimDueDeliveries(
+  }
+
+  function claim(limit: number) {
+    return claimDueDeliveries(
       deps.db,
       now(),
-      batchSize,
+      limit,
       deps.config.WEBHOOK_TIMEOUT_MS + LEASE_GRACE_MS,
       deps.config.WEBHOOK_MAX_ATTEMPTS,
     );
-    const outcomes = await Promise.all(claimed.map((d) => attemptDelivery(deliveryDeps, d)));
-    for (const o of outcomes) result[o] += 1;
+  }
 
+  async function housekeeping(): Promise<void> {
     if (deps.housekeeping !== false && Date.now() - lastPurge > 60_000) {
       lastPurge = Date.now();
       await purgeExpiredIdempotencyKeys(deps.db, now());
       await purgeOldRecords(deps.db, now(), deps.config.RETENTION_DAYS);
     }
+  }
+
+  /** One dispatch + claim + attempts pass that waits for all its attempts (tests, one-shot runs). */
+  async function tick(): Promise<TickResult> {
+    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0, lost: 0 };
+    await dispatch(result);
+    const claimed = await claim(batchSize);
+    const outcomes = await Promise.all(claimed.map((d) => attemptDelivery(deliveryDeps, d)));
+    for (const o of outcomes) result[o] += 1;
+    await housekeeping();
     return result;
+  }
+
+  /**
+   * Continuous mode: attempts run as a pool of `batchSize` slots — a pass claims only as many deliveries as there are
+   * free slots and does not wait for them, so one slow endpoint never holds a whole batch (no per-tick barrier); a
+   * slot freed by a finished attempt is refilled on the next pass.
+   */
+  async function pump(): Promise<void> {
+    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0, lost: 0 };
+    await dispatch(result);
+    const free = batchSize - inflight.size;
+    if (free > 0) {
+      for (const d of await claim(free)) {
+        const p: Promise<void> = attemptDelivery(deliveryDeps, d)
+          .then(() => undefined)
+          .catch((err: unknown) => deps.logger.error({ err, deliveryId: d.id }, 'webhook attempt failed'))
+          .finally(() => inflight.delete(p));
+        inflight.add(p);
+      }
+    }
+    await housekeeping();
   }
 
   function schedule() {
     if (stopped) return;
     timer = setTimeout(() => {
-      running = tick()
-        .catch((err: unknown) => deps.logger.error({ err }, 'worker tick failed'))
+      running = pump()
+        .catch((err: unknown) => deps.logger.error({ err }, 'worker pass failed'))
         .finally(() => {
           running = null;
           schedule();
@@ -124,6 +159,7 @@ export function createWorker(deps: WorkerDeps): Worker {
       stopped = true;
       if (timer) clearTimeout(timer);
       await running;
+      await Promise.all([...inflight]);
     },
   };
 }

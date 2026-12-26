@@ -285,7 +285,7 @@ describe('webhook worker', () => {
     await makeWorker(ctx, { fetch: hanging, config: { WEBHOOK_TIMEOUT_MS: 50 } }).tick();
     let [d] = await deliveriesOf(s.endpoint.id);
     expect(d).toMatchObject({ status: 'failed', attempts: 1, last_status_code: null });
-    expect(d!.last_error).toBe('timeout after 50 ms');
+    expect(d!.last_error).toBe('Нет ответа за 50 мс');
 
     const broken = (async () => {
       throw new TypeError('fetch failed');
@@ -293,7 +293,7 @@ describe('webhook worker', () => {
     await makeWorker(ctx, { fetch: broken, now: () => new Date(Date.now() + 3_600_000) }).tick();
     [d] = await deliveriesOf(s.endpoint.id);
     expect(d).toMatchObject({ status: 'failed', attempts: 2 });
-    expect(d!.last_error).toBe('network error');
+    expect(d!.last_error).toMatch(/^Ошибка сети/);
   });
 
   it('treats redirects as failures (no redirect following)', async () => {
@@ -499,7 +499,8 @@ describe('delivery leases (claim tokens)', () => {
     expect(requests).toHaveLength(0);
     let [d] = await deliveriesOf(s.endpoint.id);
     expect(d).toMatchObject({ status: 'failed', attempts: 1, last_status_code: null });
-    expect(d!.last_error).toMatch(/^blocked: /);
+    // Human-readable (Russian) reason only — no machine prefix in the tenant-visible log.
+    expect(d!.last_error).toBe('Адрес указывает во внутреннюю сеть');
 
     // Same endpoint, now public: an error response's body (could be an internal service's answer) is not kept.
     const g = gatedFetch();

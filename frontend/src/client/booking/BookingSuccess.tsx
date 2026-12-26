@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import type { MyBookingDto } from '@hb/shared';
 import { formatDate, formatRub, formatTime } from '../../lib/format';
 import { CancelPolicyText } from '../CancelPolicyText';
-import { capitalize } from '../text';
+import { cancelDeadlinePassed, capitalize } from '../text';
 
 interface BookingSuccessProps {
   booking: MyBookingDto;
@@ -42,7 +42,15 @@ export function BookingSuccess({ booking, cancelPolicyHours, onBookMore, locatio
           </Text>
         </Stack>
         <Text size="sm" c="dimmed">
-          Бронирование подтверждено. <CancelPolicyText hours={cancelPolicyHours} />
+          Бронирование подтверждено.{' '}
+          {cancelDeadlinePassed(booking.starts_at, cancelPolicyHours) ? (
+            <Text span c="orange.8" size="sm" data-testid="no-online-cancel">
+              Отменить его онлайн уже нельзя — до начала меньше, чем требует правило студии; для отмены
+              обратитесь в студию.
+            </Text>
+          ) : (
+            <CancelPolicyText hours={cancelPolicyHours} />
+          )}
         </Text>
         <Group justify="center" gap="sm">
           <Button component={Link} to="/me">

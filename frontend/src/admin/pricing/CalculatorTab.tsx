@@ -7,7 +7,7 @@ import { errorMessage } from '../../api/client';
 import { todayIn } from '../../lib/format';
 import { useQuote } from '../api/bookings';
 import { fromDateString, toDateString } from '../calendar/dayRange';
-import { formatDuration, localMinutesToIso, openRangesFor } from '../calendar/layout';
+import { formatDuration, localMinutesToIso, openRangesAcrossMidnight } from '../calendar/layout';
 import { PriceBreakdownView } from '../components/PriceBreakdownView';
 
 /**
@@ -45,7 +45,7 @@ export function CalculatorTab({ bid, tz, halls }: { bid: string; tz: string; hal
     : null;
   const [debounced] = useDebouncedValue(body, 250);
   const quote = useQuote(bid, debounced);
-  const open = hall ? openRangesFor(hall, date) : [];
+  const open = hall ? openRangesAcrossMidnight(hall, date) : [];
   const outside = hall && !open.some((o) => o.start <= start && start + duration <= o.end);
 
   return (

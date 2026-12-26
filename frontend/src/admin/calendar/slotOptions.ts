@@ -4,8 +4,14 @@ import type { BookingDto, HallDto } from '@hb/shared';
 import { dayjs } from '../../lib/dayjs';
 import { todayIn } from '../../lib/format';
 import { useBookings } from '../api/bookings';
-import { dayRange } from './dayRange';
-import { durationOptions, isoToLocalMinutes, openRangesFor, startOptions, type MinuteRange } from './layout';
+import {
+  durationOptions,
+  isoToLocalMinutes,
+  localMinutesToIso,
+  openRangesAcrossMidnight,
+  startOptions,
+  type MinuteRange,
+} from './layout';
 
 export interface SlotValue {
   hallId: string | null;
@@ -49,7 +55,8 @@ export function computeSlotOptions(args: {
   const { halls, value, bookings, tz, now, excludeBookingId } = args;
   const hall = halls.find((h) => h.id === value.hallId) ?? null;
   if (!hall) return { hall, starts: [], durations: [], open: [], busy: [], value, problem: 'Выберите зал' };
-  const open = openRangesFor(hall, value.date);
+  // Includes the night after the date (24:00 → next day 00:00) so bookings may end after midnight.
+  const open = openRangesAcrossMidnight(hall, value.date);
   const busy: MinuteRange[] = bookings
     .filter((b) => b.hall_id === hall.id && b.id !== excludeBookingId && b.status !== 'cancelled')
     .map((b) => ({
@@ -58,12 +65,12 @@ export function computeSlotOptions(args: {
     }));
   const nowMin = nowMinutesFor(value.date, tz, now);
   const starts = startOptions(open, hall.slot_step_min).filter(
-    (s) => (nowMin === null || s >= nowMin) && durationOptions(hall, s, open, busy).length > 0,
+    (s) => s < 1440 && (nowMin === null || s >= nowMin) && durationOptions(hall, s, open, busy).length > 0,
   );
   const durations = value.start === null ? [] : durationOptions(hall, value.start, open, busy);
   const effective = { ...value, duration: value.duration ?? durations[0] ?? null };
   let problem: string | null = null;
-  if (open.length === 0) problem = 'Зал в этот день закрыт';
+  if (!open.some((o) => o.start < 1440)) problem = 'Зал в этот день закрыт';
   else if (starts.length === 0) problem = 'На эту дату нет свободного времени';
   else if (effective.start === null) problem = 'Выберите время начала';
   else if (!starts.includes(effective.start))
@@ -80,7 +87,12 @@ export function useSlotOptions(
   value: SlotValue,
   opts: { excludeBookingId?: string; now: Date },
 ): SlotOptions {
-  const bookings = useBookings(bid, dayRange(value.date, tz), false);
+  // The date plus the following night: bookings after midnight limit durations that cross it.
+  const range = useMemo(
+    () => ({ from: localMinutesToIso(value.date, 0, tz), to: localMinutesToIso(value.date, 2880, tz) }),
+    [value.date, tz],
+  );
+  const bookings = useBookings(bid, range, false);
   const { excludeBookingId, now } = opts;
   return useMemo(
     () => ({

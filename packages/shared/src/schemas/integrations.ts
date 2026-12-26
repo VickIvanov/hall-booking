@@ -124,6 +124,7 @@ export const InboundEventBody = z
     /** Optional payment status change carried with status_changed. */
     payment_status: PaymentStatus.optional(),
     reason: z.string().max(500).optional(),
+    /** When the change happened in the external system; at most 5 minutes ahead of our clock (else 400). */
     occurred_at: IsoDateTime,
   })
   .refine((b) => b.booking_id != null || b.external_ref != null, {
@@ -140,13 +141,16 @@ export const InboundEventParams = z.object({ endpointId: Uuid });
 export const InboundResultDto = z.object({
   event_id: z.string(),
   /**
-   * applied = state changed; noop = already in target state; stale = occurred_at is older than an event already
-   * accepted for this booking (out-of-order delivery) — stored, no effect.
+   * applied = state changed; noop = already in target state. Out-of-order delivery is resolved per field and per
+   * endpoint: a field (status / payment_status) that a newer accepted event of the same endpoint already set is
+   * skipped (listed in stale_fields) and the rest is applied; when every field is stale the event is answered
+   * 409 STALE_EVENT (stored, no effect). 'stale' only appears in results stored by older versions.
    */
   result: z.enum(['applied', 'noop', 'stale']),
   booking_id: Uuid,
   status: BookingStatus,
   payment_status: PaymentStatus,
+  stale_fields: z.array(z.enum(['status', 'payment_status'])).optional(),
 });
 export type InboundResultDto = z.infer<typeof InboundResultDto>;
 // GET /api/v1/businesses/:bid/integrations/inbound-events?endpoint_id&limit → { items: InboundEventDto[] }
@@ -190,10 +194,14 @@ export type CreateApiKeyResponse = z.infer<typeof CreateApiKeyResponse>;
 // POST /api-keys/:id/revoke → ApiKeyDto
 
 // ── External REST API (auth: header `X-Api-Key: hbk_...`; scoped to the key's business)
-// GET   /api/v1/external/bookings?from&to[&hall_id][&status][&updated_since] → BookingListResponse
+// GET   /api/v1/external/bookings?from&to[&hall_id][&status] → ExternalBookingListResponse (by starts_at)
+//       Sync (change feed): ?updated_since=ISO for the first page, then ?cursor=<next_cursor> — returns every
+//       booking changed after the cursor in commit-safe order; keep the last next_cursor and poll with it.
 // GET   /api/v1/external/bookings/:id → BookingDto
 // POST  /api/v1/external/bookings → 201 BookingDto (source='external')
-// PATCH /api/v1/external/bookings/:id → BookingDto
+// PATCH /api/v1/external/bookings/:id → BookingDto. version (or If-Match) is required for hall / time / status /
+// cancel changes (400 without it, 409 VERSION_CONFLICT when stale); payment_status, external_ref and comment alone
+// may be sent without it.
 // Mutating requests honor `Idempotency-Key` header (24h): same key+same body → stored response replayed;
 // same key + different body → 422 IDEMPOTENCY_KEY_REUSED; still in flight → 409 IDEMPOTENCY_IN_PROGRESS.
 export const ExternalBookingListQuery = z.object({
@@ -201,10 +209,25 @@ export const ExternalBookingListQuery = z.object({
   to: IsoDateTime.optional(),
   hall_id: Uuid.optional(),
   status: BookingStatus.optional(),
+  /** Change feed, first page: bookings changed at or after this time (ordered by change, not by start). */
   updated_since: IsoDateTime.optional(),
+  /** Change feed: continue after next_cursor of the previous page. */
+  cursor: z
+    .string()
+    .regex(/^\d{1,20}-\d{1,20}$/, 'Некорректный cursor')
+    .optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
 });
 export type ExternalBookingListQuery = z.input<typeof ExternalBookingListQuery>;
+export const ExternalBookingListResponse = z.object({
+  items: z.array(BookingDto),
+  /**
+   * Change feed (updated_since / cursor requests): position after the last returned item — pass it as `cursor` in the
+   * next call (unchanged when nothing new). null for plain range listings.
+   */
+  next_cursor: z.string().nullable(),
+});
+export type ExternalBookingListResponse = z.infer<typeof ExternalBookingListResponse>;
 export const ExternalCreateBookingBody = z.object({
   hall_id: Uuid,
   starts_at: IsoDateTime,

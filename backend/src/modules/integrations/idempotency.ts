@@ -4,8 +4,9 @@
  *    it), then the handler runs in a transaction that also locks the claim row and stores the 2xx response — the
  *    effect and its stored response commit atomically. 4xx outcomes are stored too; 5xx/unexpected errors release
  *    the key so the client can retry;
- *  - same key + same method/path/body → the stored status + body are replayed (header Idempotent-Replayed: true);
- *  - same key + different request → 422 IDEMPOTENCY_KEY_REUSED;
+ *  - same key + same method/path/body/If-Match → the stored status + body (+ ETag) are replayed (header
+ *    Idempotent-Replayed: true);
+ *  - same key + different request (incl. a different If-Match precondition) → 422 IDEMPOTENCY_KEY_REUSED;
  *  - same key while the first is still running → 409 IDEMPOTENCY_IN_PROGRESS (an in-flight claim older than
  *    IN_FLIGHT_STALE_MS is considered abandoned by a crashed process and taken over).
  */
@@ -74,7 +75,12 @@ export async function withIdempotency(
   }
   const method = req.method;
   const path = req.url.split('?')[0] ?? req.url;
-  const requestHash = sha256Hex(canonicalJson({ method, path, body: req.body ?? null }));
+  // The precondition is part of the request: a retry with a corrected If-Match is a different request (→ 422), not
+  // a replay of the stored 409.
+  const ifMatch = req.headers['if-match'];
+  const requestHash = sha256Hex(
+    canonicalJson({ method, path, body: req.body ?? null, if_match: ifMatch === '' ? undefined : ifMatch }),
+  );
 
   let claimId: string | null = null;
   for (let attempt = 0; attempt < 3 && claimId === null; attempt += 1) {
@@ -134,6 +140,7 @@ export async function withIdempotency(
       throw errors.conflict('IDEMPOTENCY_IN_PROGRESS', 'Запрос с этим Idempotency-Key ещё выполняется');
     }
     reply.header('Idempotent-Replayed', 'true');
+    if (existing.response_etag) reply.header('etag', existing.response_etag);
     return reply.status(existing.response_status).send(existing.response_body);
   }
   if (claimId === null) throw errors.conflict('IDEMPOTENCY_IN_PROGRESS', 'Повторите запрос');
@@ -156,7 +163,7 @@ export async function withIdempotency(
         );
       }
       const r = await handler(trx);
-      await store(trx, claimed, r);
+      await store(trx, claimed, r, reply);
       return r;
     });
   } catch (err) {
@@ -171,10 +178,16 @@ export async function withIdempotency(
   return reply.status(result.status).send(result.body);
 }
 
-async function store(db: DbOrTrx, id: string, r: HandlerResult): Promise<void> {
+/** Stores the response (and the headers a client chains on, i.e. ETag) for replays. */
+async function store(db: DbOrTrx, id: string, r: HandlerResult, reply?: FastifyReply): Promise<void> {
+  const etag = reply?.getHeader('etag');
   await db
     .updateTable('idempotency_keys')
-    .set({ response_status: r.status, response_body: JSON.stringify(r.body ?? null) })
+    .set({
+      response_status: r.status,
+      response_body: JSON.stringify(r.body ?? null),
+      response_etag: typeof etag === 'string' ? etag : null,
+    })
     .where('id', '=', id)
     .execute();
 }

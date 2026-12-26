@@ -23,8 +23,10 @@ import {
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { DbOrTrx } from '../../db/index';
+import { PROMO_TRIES_PER_MINUTE } from '../../lib/limiters';
 import { getBusiness } from '../../lib/business-guard';
 import { errors } from '../../lib/errors';
+import { assertOwnedId } from '../../lib/owned';
 import { isPgError } from '../../lib/pg-errors';
 import { loadBusinessBySlug } from '../businesses/lookup';
 import { toDurationDiscountDto, toPriceRuleDto, toPromoCodeDto } from './mappers';
@@ -68,18 +70,16 @@ function defined<T extends object>(obj: T): Partial<T> {
 }
 
 /**
- * Public quote: a generous budget for price previews, a tight one for quotes that try a promo code (the answer
- * reveals whether a code exists, so codes must not be enumerable). Keyed by the client address (see TRUST_PROXY).
+ * Public quote: a generous budget for price previews per client address (see TRUST_PROXY). Quotes that try a promo
+ * code also draw from the shared per-address promo budget (app.limiters.promo, also used by client bookings): the
+ * answer reveals whether a code exists, so codes must not be enumerable through either route.
  */
-const hasPromo = (req: { body: unknown }) =>
-  Boolean((req.body as { promo_code?: unknown } | undefined)?.promo_code);
 export const PUBLIC_QUOTE_MAX = 120;
-export const PUBLIC_PROMO_QUOTE_MAX = 20;
+export const PUBLIC_PROMO_QUOTE_MAX = PROMO_TRIES_PER_MINUTE;
 const publicQuoteRateLimit = {
   timeWindow: '1 minute',
-  hook: 'preHandler' as const,
-  keyGenerator: (req: { ip: string; body: unknown }) => `${req.ip}${hasPromo(req) ? '|promo' : ''}`,
-  max: (_req: unknown, key: string) => (key.endsWith('|promo') ? PUBLIC_PROMO_QUOTE_MAX : PUBLIC_QUOTE_MAX),
+  max: PUBLIC_QUOTE_MAX,
+  keyGenerator: (req: { ip: string }) => req.ip,
 };
 
 const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -111,6 +111,7 @@ const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
       const business = getBusiness(req);
       let q = app.db.selectFrom('price_rules').selectAll().where('business_id', '=', business.id);
       const hallId = req.query.hall_id;
+      await assertOwnedId(app.db, 'halls', business.id, hallId);
       if (hallId) q = q.where((eb) => eb.or([eb('hall_id', '=', hallId), eb('hall_id', 'is', null)]));
       const rows = await q
         .orderBy(sql`hall_id nulls first`)
@@ -166,8 +167,9 @@ const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
       const existing = await findRule(business.id, req.params.id);
       const changes = defined(req.body);
       const merged = { ...toPriceRuleDto(existing), ...changes };
-      if (hmToMinutes(merged.time_to) <= hmToMinutes(merged.time_from))
-        throw invalid('time_to', 'Конец интервала должен быть позже начала', 'time_to <= time_from');
+      // time_to < time_from = a night tariff across midnight (see CreatePriceRuleBody); only an empty one is invalid.
+      if (hmToMinutes(merged.time_to) === hmToMinutes(merged.time_from))
+        throw invalid('time_to', 'Начало и конец интервала совпадают', 'time_to = time_from');
       if (changes.hall_id !== undefined) await assertHall(app.db, business.id, changes.hall_id);
       if (Object.keys(changes).length === 0) return toPriceRuleDto(existing);
       const row = await app.db
@@ -459,6 +461,7 @@ const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { tags: ['public'], params: SlugParams, body: QuoteBody, response: { 200: QuoteResponse } },
     },
     async (req) => {
+      if (req.body.promo_code) await app.limiters.promo.consume(req);
       const business = await loadBusinessBySlug(app.db, req.params.slug);
       return quote(app.db, business, req.body, { now: app.clock.now(), activeHallsOnly: true });
     },

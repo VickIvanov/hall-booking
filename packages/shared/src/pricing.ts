@@ -18,8 +18,9 @@
  * A minute belongs to a rule by its local wall-clock time, so a window inside the repeated hour of a DST fall-back
  * applies to both occurrences, and one inside a spring-forward gap never applies.
  *
- * Rule intervals are wall-clock times of one local day (time_from < time_to, time_to may be "24:00").
- * A night tariff 22:00–06:00 is therefore two rules: 22:00–24:00 and 00:00–06:00 (on the following weekdays).
+ * Rule intervals are wall-clock times of one local day (time_to may be "24:00"). A rule with time_to < time_from is a
+ * night tariff across midnight: on each listed weekday it covers time_from–24:00, and 00:00–time_to on the FOLLOWING
+ * day (so "Fri 22:00–02:00" prices Fri 22:00 → Sat 02:00). Internally it is split into those two parts (same id).
  */
 import { DateTime } from 'luxon';
 import type { PriceBreakdown, PriceLine } from './schemas/pricing';
@@ -207,8 +208,26 @@ function rulesOnDay(day: DateTime, rules: PricingRule[]): PricingRule[] {
   return rules.filter((r) => r.weekdays.includes(day.weekday));
 }
 
+/** Next ISO weekday (7 → 1). */
+const nextWeekday = (d: number) => (d % 7) + 1;
+
+/**
+ * Rules crossing midnight (time_to < time_from) → two same-day parts with the rule's id: time_from–24:00 on its
+ * weekdays and 00:00–time_to on the following weekdays.
+ */
+export function splitOvernightRules(rules: readonly PricingRule[]): PricingRule[] {
+  return rules.flatMap((r) => {
+    const from = hmToMinutes(r.time_from);
+    const to = hmToMinutes(r.time_to);
+    if (to >= from) return [r];
+    const evening: PricingRule = { ...r, time_to: '24:00' };
+    if (to === 0) return [evening];
+    return [evening, { ...r, weekdays: r.weekdays.map(nextWeekday), time_from: '00:00' }];
+  });
+}
+
 function hallRules(rules: PricingRule[], hall: PricingHall): PricingRule[] {
-  return rules.filter((r) => appliesToHall(r.hall_id, hall));
+  return splitOvernightRules(rules.filter((r) => appliesToHall(r.hall_id, hall)));
 }
 
 interface Segment {

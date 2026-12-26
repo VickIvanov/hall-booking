@@ -6,7 +6,8 @@
  *  2. Dedupe: the inbound_events row (UNIQUE endpoint_id+event_id) is inserted first in the same transaction as the
  *     effect. A concurrent duplicate blocks on the unique index until the first commits, then replays the stored
  *     result — so every event has exactly one effect, and all repeats get the same status + body.
- *  3. Business outcomes are stored too: unknown booking → 404, invalid transition → 409 (replayed on repeat).
+ *  3. Business outcomes are stored too: unknown booking → 404, invalid transition / fully stale event → 409
+ *     (replayed on repeat), with the booking they were about. occurred_at more than 5 min ahead → 400, not stored.
  *     Unexpected errors roll everything back (nothing stored) so the sender's retry is processed normally.
  */
 import type { FastifyReply } from 'fastify';
@@ -18,7 +19,7 @@ import {
   type ErrorResponse,
   type InboundResultDto as InboundResult,
 } from '@hb/shared';
-import { verifySignature, WEBHOOK_HEADERS } from '@hb/shared/webhook-signature';
+import { SIGNATURE_TOLERANCE_SEC, verifySignature, WEBHOOK_HEADERS } from '@hb/shared/webhook-signature';
 import { sql } from 'kysely';
 import { type z } from 'zod';
 import type { Trx } from '../../db/index';
@@ -46,38 +47,49 @@ async function findTarget(trx: Trx, businessId: string, ev: ParsedEvent): Promis
   return lockBooking(trx, businessId, found.id, { hallLock: true });
 }
 
+type InboundField = 'status' | 'payment_status';
+
 /**
- * Latest occurred_at of an inbound event already accepted (200) for the booking. Events of the external system can
- * arrive out of order (retries, parallel delivery); an event older than this watermark must not overwrite the newer
- * state it already reported.
+ * Per-field watermarks: the latest occurred_at among events of THIS endpoint already accepted (200) for the booking
+ * that set the field. Events of the external system can arrive out of order (retries, parallel delivery); a field
+ * an older event sets must not overwrite what a newer event already reported — but the fields the newer events did
+ * not touch are still applied (a payment-only update never hides an earlier cancellation). Scoped to the endpoint:
+ * another system's clock and events say nothing about this one's ordering.
  */
-async function lastAppliedAt(trx: Trx, businessId: string, bookingId: string): Promise<Date | null> {
+async function fieldWatermarks(
+  trx: Trx,
+  endpointId: string,
+  bookingId: string,
+): Promise<Record<InboundField, Date | null>> {
   const row = await trx
     .selectFrom('inbound_events')
-    .select(sql<Date | null>`max((payload->>'occurred_at')::timestamptz)`.as('at'))
-    .where('business_id', '=', businessId)
+    .select([
+      sql<Date | null>`max((payload->>'occurred_at')::timestamptz) filter (where payload->>'type' = 'booking.cancelled' or payload ? 'status')`.as(
+        'status',
+      ),
+      sql<Date | null>`max((payload->>'occurred_at')::timestamptz) filter (where payload ? 'payment_status')`.as(
+        'payment_status',
+      ),
+    ])
+    .where('endpoint_id', '=', endpointId)
     .where('booking_id', '=', bookingId)
     .where('result_status', '=', 200)
     .executeTakeFirst();
-  return row?.at ?? null;
+  return { status: row?.status ?? null, payment_status: row?.payment_status ?? null };
 }
 
 /** Applies the event as ONE booking change (one version bump, one outbound event); returns the 200 body. */
 async function applyInbound(
   trx: Trx,
-  businessId: string,
+  endpoint: { id: string; business_id: string },
   ev: ParsedEvent,
   now: Date,
+  /** Filled as soon as the target is known, so rejected (409/422) outcomes are stored with their booking too. */
+  resolved: { bookingId: string | null },
 ): Promise<InboundResult> {
+  const businessId = endpoint.business_id;
   const target = await findTarget(trx, businessId, ev);
-  const result = (current: Booking, result: InboundResult['result']): InboundResult => ({
-    event_id: ev.event_id,
-    result,
-    booking_id: current.id,
-    status: current.status,
-    payment_status: current.payment_status,
-  });
-
+  resolved.bookingId = target.id;
   const wantStatus = ev.type === 'booking.cancelled' ? 'cancelled' : ev.status;
   // A cancelled booking cannot be revived from outside (the slot may be taken) → 409 INVALID_TRANSITION.
   if (target.status === 'cancelled' && wantStatus !== undefined && wantStatus !== 'cancelled') {
@@ -87,8 +99,26 @@ async function applyInbound(
     });
   }
   // Checked after the terminal-state rule: reviving a cancelled booking stays a 409 whatever its age.
-  const watermark = await lastAppliedAt(trx, businessId, target.id);
-  if (watermark && new Date(ev.occurred_at).getTime() < watermark.getTime()) return result(target, 'stale');
+  const marks = await fieldWatermarks(trx, endpoint.id, target.id);
+  const occurred = new Date(ev.occurred_at).getTime();
+  const isStale = (f: InboundField) => {
+    const mark = marks[f];
+    return mark !== null && occurred < mark.getTime();
+  };
+  const staleFields: InboundField[] = [];
+  const setsStatus = wantStatus !== undefined;
+  const setsPayment = ev.payment_status !== undefined;
+  if (setsStatus && isStale('status')) staleFields.push('status');
+  if (setsPayment && isStale('payment_status')) staleFields.push('payment_status');
+  const applyStatus = setsStatus && !staleFields.includes('status');
+  const applyPayment = setsPayment && !staleFields.includes('payment_status');
+  if (!applyStatus && !applyPayment) {
+    throw errors.conflict(
+      'STALE_EVENT',
+      'Событие старше уже применённых изменений этих полей — не применено',
+      { stale_fields: staleFields, status: target.status, payment_status: target.payment_status },
+    );
+  }
 
   const business = await trx
     .selectFrom('businesses')
@@ -100,15 +130,23 @@ async function applyInbound(
     bookingId: target.id,
     expectedVersion: undefined,
     patch: {
-      ...(ev.payment_status !== undefined && { payment_status: ev.payment_status }),
-      ...(wantStatus === 'cancelled'
-        ? { cancel: { reason: ev.reason ?? null, cancelledBy: 'external' as const } }
-        : wantStatus !== undefined && { status: wantStatus }),
+      ...(applyPayment && { payment_status: ev.payment_status }),
+      ...(applyStatus &&
+        (wantStatus === 'cancelled'
+          ? { cancel: { reason: ev.reason ?? null, cancelledBy: 'external' as const } }
+          : { status: wantStatus })),
     },
     source: 'external',
     now,
   });
-  return result(current, current.version !== target.version ? 'applied' : 'noop');
+  return {
+    event_id: ev.event_id,
+    result: current.version !== target.version ? 'applied' : 'noop',
+    booking_id: current.id,
+    status: current.status,
+    payment_status: current.payment_status,
+    ...(staleFields.length > 0 && { stale_fields: staleFields }),
+  };
 }
 
 export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -159,6 +197,15 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
       const parsed = InboundEventBody.safeParse(req.body);
       if (!parsed.success) throw zodValidationError(parsed.error);
       const ev = parsed.data;
+      // A clock running ahead (or a bogus date) would otherwise make every later event of the booking look stale.
+      if (new Date(ev.occurred_at).getTime() > app.clock.now().getTime() + SIGNATURE_TOLERANCE_SEC * 1000) {
+        throw errors.validation('occurred_at в будущем', [
+          {
+            path: ['occurred_at'],
+            message: `Не позже чем через ${SIGNATURE_TOLERANCE_SEC} с от текущего времени`,
+          },
+        ]);
+      }
 
       const outcome = await withTx(app.db, async (trx) => {
         const claimed = await trx
@@ -179,12 +226,11 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
 
         let status: number;
         let body: InboundResult | ErrorResponse;
-        let bookingId: string | null = null;
+        const resolved = { bookingId: null as string | null };
         try {
-          const result = await applyInbound(trx, endpoint.business_id, ev, app.clock.now());
+          const result = await applyInbound(trx, endpoint, ev, app.clock.now(), resolved);
           status = 200;
           body = result;
-          bookingId = result.booking_id;
         } catch (err) {
           if (!(err instanceof AppError) || err.statusCode >= 500) throw err;
           status = err.statusCode;
@@ -192,7 +238,7 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
         }
         await trx
           .updateTable('inbound_events')
-          .set({ result_status: status, result_body: body, booking_id: bookingId })
+          .set({ result_status: status, result_body: body, booking_id: resolved.bookingId })
           .where('id', '=', claimed.id)
           .execute();
         return { status, body, replayed: false };

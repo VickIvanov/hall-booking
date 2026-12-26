@@ -240,7 +240,7 @@ describe('PUT working-hours', () => {
     ];
     const res = await req('PUT', apiPaths.hallWorkingHours(bid, hall.id), u.headers, { intervals });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ hall_id: hall.id, intervals });
+    expect(res.json()).toEqual({ hall_id: hall.id, intervals, affected_bookings: [] });
     const dto = (await req('GET', apiPaths.hall(bid, hall.id), u.headers)).json();
     expect(dto.working_hours).toEqual(intervals);
 

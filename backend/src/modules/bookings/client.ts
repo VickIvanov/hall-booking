@@ -11,6 +11,7 @@ import type { Booking, Business } from '../../db/types';
 import type { AuthUser } from '../../types/fastify';
 import { errors } from '../../lib/errors';
 import { toIso } from '../../lib/mappers';
+import { isRefundDue } from './mappers';
 
 const HOUR = 3_600_000;
 
@@ -124,6 +125,7 @@ export function toMyBookingDto(row: MyRow, now: Date): MyBookingDto {
     can_cancel: canClientCancel(row, row.b_cancel_policy_hours, now),
     cancel_deadline: live ? toIso(cancelDeadline(row.starts_at, row.b_cancel_policy_hours)) : null,
     cancelled_at: toIso(row.cancelled_at),
+    refund_due: isRefundDue(row),
     created_at: toIso(row.created_at),
   };
 }

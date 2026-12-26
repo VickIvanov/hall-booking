@@ -5,7 +5,7 @@ import type { OtpVerifyResponse } from '@hb/shared';
 import { authApi } from '../api/auth';
 import { errorMessage } from '../api/client';
 import { useAuth } from '../auth/useAuth';
-import { phoneError } from '../lib/phone';
+import { displayPhone, phoneError } from '../lib/phone';
 
 /** Two-step phone login (phone → 4-digit code). Shared by admin and client login pages. */
 export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyResponse) => void }) {
@@ -70,7 +70,7 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
   return (
     <Stack>
       <Text size="sm">
-        Код отправлен на {phone}.{' '}
+        Код отправлен на {displayPhone(phone)}.{' '}
         {hint && (
           <Text span c="dimmed">
             Демо-режим: введите {hint}

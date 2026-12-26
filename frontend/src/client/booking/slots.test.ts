@@ -8,7 +8,9 @@ import {
   estimatePrice,
   formatDuration,
   freeRunLength,
+  ignoredTapReason,
   minSlots,
+  nightContinuation,
   priceRange,
   resolveSelection,
   selectionRange,
@@ -208,5 +210,70 @@ describe('priceRange / formatDuration', () => {
     expect(formatDuration(30)).toBe('30 мин');
     expect(formatDuration(60)).toBe('1 ч');
     expect(formatDuration(150)).toBe('2 ч 30 мин');
+  });
+});
+
+describe('night continuation (bookings across midnight)', () => {
+  const NEXT = '2030-01-16';
+  const evening = makeSlots('22:00', '24:00');
+  const night = makeSlots('00:00', '03:00', { date: NEXT, unavailable: ['02:00'] });
+
+  it('takes the contiguous free run of the next day starting at midnight', () => {
+    const cont = nightContinuation(evening, night);
+    expect(cont.map((s) => s.starts_at)).toEqual([
+      at('00:00', NEXT),
+      at('00:30', NEXT),
+      at('01:00', NEXT),
+      at('01:30', NEXT),
+    ]);
+    // Not contiguous with the day (day closes at 23:00) → nothing.
+    expect(nightContinuation(makeSlots('20:00', '23:00'), night)).toEqual([]);
+    // Capped
+    expect(nightContinuation(evening, night, 60)).toHaveLength(2);
+  });
+
+  it('lets a selection start before midnight and end after it; night slots never start one', () => {
+    const slots = [...evening, ...nightContinuation(evening, night)];
+    const rules: SlotRules = { ...RULES, startableCount: evening.length };
+    const i2330 = slots.findIndex((s) => s.starts_at === at('23:30'));
+    const i0030 = slots.findIndex((s) => s.starts_at === at('00:30', NEXT));
+    // 23:30 + 1 h now fits by crossing midnight
+    expect(canStartAt(slots, i2330, rules)).toBe(true);
+    const sel = applySlotClick(
+      slots,
+      null,
+      slots.findIndex((s) => s.starts_at === at('23:00')),
+      rules,
+    );
+    const extended = applySlotClick(slots, sel, i0030, rules);
+    expect(selectionRange(slots, extended, rules)).toEqual({
+      starts_at: at('23:00'),
+      ends_at: at('01:00', NEXT),
+      minutes: 120,
+    });
+    // A first tap on a night slot does nothing and is explained
+    expect(applySlotClick(slots, null, i0030, rules)).toBeNull();
+    expect(ignoredTapReason(slots, null, i0030, rules)).toEqual({ kind: 'next-day' });
+    expect(slotStates(slots, null, rules)[i0030]).toBe('tail');
+    expect(resolveSelection(slots, { start: at('00:30', NEXT), count: 2 }, rules)).toBeNull();
+  });
+});
+
+describe('ignoredTapReason', () => {
+  it('explains a tail tap (too little free time before busy / closing), null for taps that act', () => {
+    expect(ignoredTapReason(SLOTS, null, idx('10:30'), RULES)).toEqual({
+      kind: 'too-short',
+      runEndsAt: at('11:00'),
+      next: SLOTS[idx('11:00')],
+    });
+    expect(ignoredTapReason(SLOTS, null, idx('12:30'), RULES)).toEqual({
+      kind: 'too-short',
+      runEndsAt: at('13:00'),
+      next: null,
+    });
+    expect(ignoredTapReason(SLOTS, null, idx('09:00'), RULES)).toBeNull();
+    expect(ignoredTapReason(SLOTS, null, idx('11:00'), RULES)).toBeNull(); // unavailable: disabled anyway
+    // Extending a selection to the tail slot works → nothing to explain
+    expect(ignoredTapReason(SLOTS, { start: at('10:00'), count: 2 }, idx('10:30'), RULES)).toBeNull();
   });
 });

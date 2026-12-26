@@ -4,7 +4,7 @@
  * Overlaps are NOT checked here — the DB exclusion constraint is the single source of truth (23P01 → 409).
  */
 import type { DbOrTrx } from '../../db/index';
-import type { Hall, WorkingHoursRow } from '../../db/types';
+import type { Booking, Hall, WorkingHoursRow } from '../../db/types';
 import { type AppError, errors } from '../../lib/errors';
 import { containingOpenInterval, minutesBetween, slotGridOrigin } from './local-time';
 
@@ -99,6 +99,8 @@ export function slotViolation({
   if (!open) {
     return errors.unprocessable('OUTSIDE_WORKING_HOURS', 'Зал в это время не работает');
   }
+  // An unchanged start keeps its place even if the grid changed since (step / hours edited): only the end moves.
+  if (current !== undefined && current.start.getTime() === start.getTime()) return null;
   // Same grid as availability: per local date, from the opening of the day's interval containing the start.
   const offset = minutesBetween(slotGridOrigin(hours, start, timezone) ?? open.start, start);
   if (!Number.isInteger(offset) || offset % hall.slot_step_min !== 0) {
@@ -114,4 +116,43 @@ export function slotViolation({
 export function assertSlot(check: SlotCheck): void {
   const violation = slotViolation(check);
   if (violation) throw violation;
+}
+
+/**
+ * Future live bookings of the hall that the hall's current settings (hours, step, min duration, activity) no longer
+ * admit — reported after such a change so the admin can move or cancel them. A booking already in progress is judged
+ * as if being kept (its start may be in the past and off the new grid).
+ */
+export async function strandedBookings(
+  db: DbOrTrx,
+  business: { id: string; timezone: string },
+  hallId: string,
+  now: Date,
+): Promise<{ booking: Booking; violation: AppError }[]> {
+  const { hall, hours } = await loadHallWithHours(db, business.id, hallId);
+  const rows = await db
+    .selectFrom('bookings')
+    .selectAll()
+    .where('business_id', '=', business.id)
+    .where('hall_id', '=', hallId)
+    .where('status', '<>', 'cancelled')
+    .where('ends_at', '>', now)
+    .orderBy('starts_at')
+    .limit(500)
+    .execute();
+  const out: { booking: Booking; violation: AppError }[] = [];
+  for (const b of rows) {
+    const violation = slotViolation({
+      timezone: business.timezone,
+      hall,
+      hours,
+      start: b.starts_at,
+      end: b.ends_at,
+      // Judged at its own start: being in the future is not what changed.
+      now: b.starts_at < now ? now : b.starts_at,
+      current: { start: b.starts_at, end: b.ends_at },
+    });
+    if (violation) out.push({ booking: b, violation });
+  }
+  return out;
 }

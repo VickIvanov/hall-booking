@@ -16,6 +16,9 @@ declare module 'fastify' {
   }
 }
 
+/** Issued keys are ~36 chars; anything much longer is junk and is refused without hashing / lookup. */
+const MAX_KEY_LENGTH = 200;
+
 /** Don't write last_used_at on every request. */
 const LAST_USED_RESOLUTION_MS = 60_000;
 
@@ -24,6 +27,13 @@ export function makeRequireApiKey(app: FastifyInstance) {
     const raw = req.headers['x-api-key'];
     const key = (Array.isArray(raw) ? raw[0] : raw)?.trim();
     if (!key) throw errors.unauthorized('Нужен заголовок X-Api-Key');
+    // An address that keeps failing is refused before the lookup, so a right guess cannot be told apart either.
+    await app.limiters.apiKeyFailures.assertAvailable(req);
+    const fail = async () => {
+      await app.limiters.apiKeyFailures.consume(req);
+      return errors.unauthorized('Неверный или отозванный API-ключ');
+    };
+    if (key.length > MAX_KEY_LENGTH) throw await fail();
     const row = await app.db
       .selectFrom('api_keys')
       .innerJoin('businesses', 'businesses.id', 'api_keys.business_id')
@@ -32,7 +42,7 @@ export function makeRequireApiKey(app: FastifyInstance) {
       .where('api_keys.key_hash', '=', sha256Hex(key))
       .where('api_keys.revoked_at', 'is', null)
       .executeTakeFirst();
-    if (!row) throw errors.unauthorized('Неверный или отозванный API-ключ');
+    if (!row) throw await fail();
     const { api_key_id, last_used_at, ...business } = row;
     const now = app.clock.now();
     if (!last_used_at || now.getTime() - last_used_at.getTime() > LAST_USED_RESOLUTION_MS) {

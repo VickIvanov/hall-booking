@@ -77,6 +77,29 @@ describe('OnboardingPage', () => {
     expect(await screen.findByTestId('where')).toHaveTextContent(`/admin/${BID}/calendar`);
   });
 
+  it('halls step: «Укажите цену» is shown on the price input and goes away once the price is filled', async () => {
+    mockApi({});
+    const user = userEvent.setup();
+    renderWithProviders(<OnboardingPage />);
+    await user.type(screen.getByLabelText(/Название студии/), 'Студия');
+    await user.click(screen.getByRole('button', { name: 'Далее' }));
+
+    const price = await screen.findByLabelText('Цена зала 1');
+    const name = screen.getByLabelText('Название зала 1');
+    await user.clear(price);
+    await user.click(screen.getByRole('button', { name: 'Далее' }));
+    expect(await screen.findByText('Укажите цену')).toBeInTheDocument();
+    expect(price).toHaveAttribute('aria-invalid', 'true');
+    expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('Название зала 1')).toBeInTheDocument(); // still on the halls step
+
+    await user.type(price, '1500');
+    await waitFor(() => expect(screen.queryByText('Укажите цену')).not.toBeInTheDocument());
+    expect(price).not.toHaveAttribute('aria-invalid', 'true');
+    await user.click(screen.getByRole('button', { name: 'Ещё зал' }));
+    expect(screen.queryByText('Укажите цену')).not.toBeInTheDocument();
+  });
+
   it('a retry after a partial failure does not create the business twice', async () => {
     let hallCalls = 0;
     const api = mockApi({
@@ -265,6 +288,16 @@ describe('LoginPage', () => {
     const inputs = await screen.findAllByRole('textbox');
     await user.type(inputs[0]!, '0000');
     expect(await screen.findByTestId('where')).toHaveTextContent('/admin/onboarding');
+  });
+
+  it('the code step shows the number normalized (+7 …), not as typed', async () => {
+    const api = mockApi({ [`POST ${apiPaths.otpRequest}`]: () => ok({ ok: true, dev_code_hint: '0000' }) });
+    renderLogin('/admin/login');
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/Номер телефона/), '9993685397');
+    await user.click(screen.getByRole('button', { name: 'Получить код' }));
+    expect(await screen.findByText(/Код отправлен на \+7 999 368-53-97\./)).toBeInTheDocument();
+    expect(api.callsTo('POST', apiPaths.otpRequest)).toHaveLength(1);
   });
 
   it('rejects an invalid phone on the client without calling the API', async () => {

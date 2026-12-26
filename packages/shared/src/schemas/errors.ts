@@ -16,6 +16,7 @@ export const ErrorCode = z.enum([
   'SLOT_TAKEN', // 409 — overlaps another booking (SQLSTATE 23P01)
   'VERSION_CONFLICT', // 409 — optimistic lock failed; details.current_version
   'INVALID_TRANSITION', // 409 — e.g. cancelling a cancelled booking
+  'STALE_EVENT', // 409 — inbound event older than events already applied for every field it sets (stored, no effect)
   'SLUG_TAKEN', // 409
   'HAS_DEPENDENTS', // 409 — e.g. deleting a hall/location that has bookings/halls
   'OUTSIDE_WORKING_HOURS', // 422

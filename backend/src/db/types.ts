@@ -17,6 +17,8 @@ export interface UsersTable {
   id: Generated<string>;
   phone: string;
   name: string | null;
+  /** Address that created the account (sign-up throttling). */
+  signup_ip: string | null;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -198,6 +200,9 @@ export interface BookingsTable {
   cancelled_by: CancelledByDb | null;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
+  /** Change cursor (set by trigger): writing transaction id (xid8, as string) and per-write sequence (bigint). */
+  change_xid: ColumnType<string, never, never>;
+  change_seq: ColumnType<string, never, never>;
 }
 
 export type OutboxEventType = 'booking.created' | 'booking.updated' | 'booking.cancelled';
@@ -288,6 +293,8 @@ export interface IdempotencyKeysTable {
   request_hash: string;
   response_status: number | null;
   response_body: Json<unknown> | null;
+  /** ETag header of the stored response (replayed with it). */
+  response_etag: string | null;
   created_at: CreatedAt;
   expires_at: Generated<Date>;
 }

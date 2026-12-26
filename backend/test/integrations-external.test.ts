@@ -139,7 +139,7 @@ describe('external REST API', () => {
       method: 'PATCH',
       url: apiPaths.externalBooking(foreign.id),
       headers: s.h,
-      payload: { status: 'cancelled' },
+      payload: { version: 1, status: 'cancelled' },
     });
     expect(crossPatch.statusCode).toBe(404);
   });
@@ -391,7 +391,7 @@ describe('external REST API', () => {
     const cancelled = await ctx.app.inject({
       method: 'PATCH',
       url: apiPaths.externalBooking(b.id),
-      headers: s.h,
+      headers: { ...s.h, 'if-match': moved.headers.etag as string },
       payload: { status: 'cancelled', cancel_reason: 'CRM' },
     });
     expect(cancelled.statusCode).toBe(200);
@@ -405,7 +405,7 @@ describe('external REST API', () => {
       method: 'PATCH',
       url: apiPaths.externalBooking(b.id),
       headers: s.h,
-      payload: { status: 'confirmed' },
+      payload: { version: cancelled.json().version, status: 'confirmed' },
     });
     expect(revive.statusCode).toBe(409);
     expect(revive.json().error.code).toBe('INVALID_TRANSITION');

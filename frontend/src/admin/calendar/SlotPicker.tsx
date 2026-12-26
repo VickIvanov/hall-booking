@@ -27,10 +27,11 @@ export function SlotPicker({
       list.unshift({ value: String(value.start), label: `${label(value.start)} — недоступно` });
     return list;
   }, [options.starts, value.start]);
+  const awaitingStart = value.start === null && options.starts.length > 0;
   const durationData = useMemo(() => {
     const list = options.durations.map((d) => ({
       value: String(d),
-      label: `${formatDuration(d)} (до ${label((value.start ?? 0) + d)})`,
+      label: `${formatDuration(d)} (до ${label((value.start ?? 0) + d)}${(value.start ?? 0) + d > 1440 ? ' след. дня' : ''})`,
     }));
     if (value.duration !== null && !options.durations.includes(value.duration))
       list.unshift({
@@ -93,7 +94,13 @@ export function SlotPicker({
         />
       </Group>
       {options.problem && !options.loading && value.hallId && (
-        <Text size="sm" c="orange.8" data-testid="slot-problem">
+        // A fresh form with nothing chosen yet is a hint, not a warning.
+        <Text
+          size="sm"
+          c={awaitingStart ? 'dimmed' : 'orange.8'}
+          data-testid="slot-problem"
+          data-severity={awaitingStart ? 'hint' : 'warning'}
+        >
           {options.problem}
         </Text>
       )}

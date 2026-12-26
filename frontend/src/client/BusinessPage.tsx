@@ -21,6 +21,7 @@ import { IconCalendarOff, IconMapPin } from '@tabler/icons-react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import type { HallAvailability, MyBookingDto, PublicBusinessDto, PublicHallDto } from '@hb/shared';
 import { errorMessage, isApiError } from '../api/client';
+import { dayjs } from '../lib/dayjs';
 import { formatRub, formatTime, todayIn } from '../lib/format';
 import { clientApi, clientKeys } from './api';
 import { BookingPanel } from './booking/BookingPanel';
@@ -34,6 +35,7 @@ import {
   estimatePrice,
   formatDuration,
   minSlots,
+  nightContinuation,
   resolveSelection,
   selectionRange,
   type Selection,
@@ -119,12 +121,44 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
     return data ? new Map<string, HallAvailability>(data.halls.map((h) => [h.hall_id, h])) : undefined;
   }, [availabilityQuery.data]);
 
-  const rules = useMemo<SlotRules | null>(
-    () => (hall ? { stepMin: hall.slot_step_min, minDurationMin: hall.min_duration_min } : null),
-    [hall],
-  );
   const hallAvailability = hall ? byHall?.get(hall.id) : undefined;
-  const slots = useMemo(() => hallAvailability?.slots ?? [], [hallAvailability]);
+  const daySlots = useMemo(() => hallAvailability?.slots ?? [], [hallAvailability]);
+
+  // A hall open until 24:00 may continue after midnight (next day from 00:00): load the next day too, so a
+  // late booking can end after midnight (e.g. 23:00–01:00) — the server and pricing support it.
+  const nextDate = dayjs(date, 'YYYY-MM-DD').add(1, 'day').format('YYYY-MM-DD');
+  const lastDaySlot = daySlots[daySlots.length - 1];
+  const runsToMidnight =
+    lastDaySlot !== undefined &&
+    Date.parse(lastDaySlot.ends_at) === dayjs.tz(nextDate, 'YYYY-MM-DD', tz).valueOf();
+  const nextAvailabilityQuery = useQuery({
+    queryKey: clientKeys.availability(business.slug, nextDate),
+    queryFn: () => clientApi.availability(business.slug, nextDate),
+    refetchInterval: AVAILABILITY_REFRESH_MS,
+    enabled: runsToMidnight,
+  });
+  const nextDaySlots = useMemo(
+    () =>
+      runsToMidnight && hall
+        ? (nextAvailabilityQuery.data?.halls.find((h) => h.hall_id === hall.id)?.slots ?? [])
+        : [],
+    [runsToMidnight, hall, nextAvailabilityQuery.data],
+  );
+  const slots = useMemo(
+    () => [...daySlots, ...nightContinuation(daySlots, nextDaySlots)],
+    [daySlots, nextDaySlots],
+  );
+  const rules = useMemo<SlotRules | null>(
+    () =>
+      hall
+        ? {
+            stepMin: hall.slot_step_min,
+            minDurationMin: hall.min_duration_min,
+            startableCount: daySlots.length,
+          }
+        : null,
+    [hall, daySlots.length],
+  );
   const selection = picked && hall && picked.hallId === hall.id && picked.date === date ? picked.sel : null;
   const resolved = rules ? resolveSelection(slots, selection, rules) : null;
   const range = rules ? selectionRange(slots, selection, rules) : null;
@@ -153,6 +187,7 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
     });
     setSelection(null);
     void queryClient.invalidateQueries({ queryKey: clientKeys.availability(business.slug, date) });
+    void queryClient.invalidateQueries({ queryKey: clientKeys.availability(business.slug, nextDate) });
   };
 
   const onBooked = (booking: MyBookingDto) => {
@@ -238,13 +273,14 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
               </Alert>
             ) : !hallAvailability || hallAvailability.open.length === 0 ? (
               <EmptyDay text="В этот день зал не работает. Выберите другую дату." />
-            ) : !slots.some((s) => s.available) ? (
+            ) : !daySlots.some((s) => s.available) ? (
               <EmptyDay text="На эту дату свободного времени нет. Попробуйте другой день или зал." />
             ) : (
               rules && (
                 <SlotGrid
                   slots={slots}
                   busy={hallAvailability.busy}
+                  nightFrom={slots.length > daySlots.length ? daySlots.length : undefined}
                   rules={rules}
                   selection={selection}
                   timezone={tz}

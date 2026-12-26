@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { presetSchedule } from '../lib/workingHours';
-import { hallBodies, timezoneOptions, validateBusinessStep, validateHallsStep } from './model';
+import {
+  hallBodies,
+  hallsStepValid,
+  timezoneOptions,
+  validateBusinessStep,
+  validateHallsStep,
+} from './model';
 import { periodPresets } from '../analytics/periods';
 
 describe('onboarding model', () => {
@@ -19,7 +25,17 @@ describe('onboarding model', () => {
         { name: 'зал 1', price: 100 },
         { name: 'Зал 3', price: null },
       ]),
-    ).toEqual([null, 'Введите название зала', 'Залы с одинаковым названием', 'Укажите цену']);
+    ).toEqual([
+      {},
+      { name: 'Введите название зала' },
+      { name: 'Залы с одинаковым названием' },
+      { price: 'Укажите цену' },
+    ]);
+    // Both fields of one row are reported at once, each on its own input.
+    expect(validateHallsStep([{ name: '', price: null }])).toEqual([
+      { name: 'Введите название зала', price: 'Укажите цену' },
+    ]);
+    expect(hallsStepValid(validateHallsStep([{ name: 'A', price: 0 }]))).toBe(true);
   });
 
   it('builds hall bodies with the shared schedule', () => {

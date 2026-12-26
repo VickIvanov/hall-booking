@@ -228,8 +228,15 @@ function BookingDetails({
               data={(['unpaid', 'paid', 'refunded'] as const).map((p) => ({
                 value: p,
                 label: PAYMENT_LABEL[p],
+                // A refund only makes sense for money that was actually paid.
+                disabled: p === 'refunded' && booking.payment_status === 'unpaid',
               }))}
             />
+            {booking.payment_status === 'unpaid' && (
+              <Text size="xs" c="dimmed">
+                Возврат можно отметить только после оплаты
+              </Text>
+            )}
           </Stack>
           <Group grow>
             {booking.status === 'pending' && (

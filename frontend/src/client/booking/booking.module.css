@@ -84,8 +84,12 @@
     border-color: var(--mantine-primary-color-filled);
   }
 
+  /* Free, but a booking can only END here: dashed outline + muted text, explained in the legend. */
   &[data-state='tail'] {
     background: var(--mantine-color-gray-0);
+    border-style: dashed;
+    border-color: var(--mantine-color-gray-5);
+    color: var(--mantine-color-gray-7);
   }
 
   &[data-state='unavailable'] {
@@ -131,6 +135,12 @@
 
   &[data-kind='unavailable'] {
     background: var(--mantine-color-gray-1);
+  }
+
+  &[data-kind='tail'] {
+    background: var(--mantine-color-gray-0);
+    border-style: dashed;
+    border-color: var(--mantine-color-gray-5);
   }
 }
 

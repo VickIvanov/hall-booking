@@ -148,6 +148,36 @@ describe('BusinessPage /b/:slug', () => {
     expect(screen.queryByTestId('selection-bar')).not.toBeInTheDocument();
   });
 
+  it('a late booking can continue after midnight when the hall is open from 00:00 the next day', async () => {
+    const NEXT = '2030-01-16';
+    const { calls } = mockApi(
+      baseRoutes({
+        availability: ({ url }) => {
+          const date = url.searchParams.get('date');
+          const slots =
+            date === DATE ? makeSlots('20:00', '24:00') : makeSlots('00:00', '03:00', { date: NEXT });
+          return json({ date, timezone: 'Europe/Moscow', halls: [hallAvailability(HALL_ID, slots)] });
+        },
+      }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText('После полуночи (следующий день)')).toBeInTheDocument();
+    expect(calls.some((c) => c.search === `?date=${NEXT}`)).toBe(true);
+    // 23:30 + 1 h is startable now (ends 00:30)
+    expect(await slot('23:30')).toHaveAttribute('data-state', 'startable');
+
+    await user.click(await slot('23:00'));
+    await user.click(await slot('00:30'));
+    const bar = await screen.findByTestId('selection-bar');
+    expect(bar).toHaveTextContent('23:00–01:00 · 2 ч');
+    await user.click(within(bar).getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    await within(drawer).findByTestId('price-breakdown');
+    const quote = calls.find((c) => c.path === apiPaths.publicQuote(SLUG));
+    expect(quote?.body).toEqual({ hall_id: HALL_ID, starts_at: at('23:00'), ends_at: at('01:00', NEXT) });
+  });
+
   it('switching to a closed hall shows an empty state', async () => {
     mockApi(baseRoutes());
     const user = userEvent.setup();
@@ -196,6 +226,31 @@ describe('BusinessPage /b/:slug', () => {
       comment: null,
     });
     expect(screen.getByRole('link', { name: 'Мои бронирования' })).toHaveAttribute('href', '/me');
+    // Booked well before the 24 h deadline: the general rule, no «can't cancel» warning.
+    expect(screen.queryByTestId('no-online-cancel')).not.toBeInTheDocument();
+  });
+
+  it('warns before confirming when the booking is already inside the cancel-policy window', async () => {
+    // A policy longer than the time left until DATE: the online-cancel deadline has already passed.
+    const routes = baseRoutes();
+    routes[0] = {
+      method: 'GET',
+      path: apiPaths.publicBusiness(SLUG),
+      handler: () => json(business({ cancel_policy_hours: 100_000 })),
+    };
+    setToken('session-token');
+    mockApi(routes);
+    const user = userEvent.setup();
+    renderPage();
+    const bar = await selectTenToNoon(user);
+    await user.click(within(bar).getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    expect(await within(drawer).findByTestId('no-online-cancel')).toHaveTextContent(
+      'эту бронь нельзя будет отменить онлайн',
+    );
+    expect(within(drawer).queryByText(/Отменить бронирование можно не позднее/)).not.toBeInTheDocument();
+    await user.click(await within(drawer).findByRole('button', { name: /Забронировать/ }));
+    expect(await screen.findByTestId('booking-success')).toHaveTextContent('Отменить его онлайн уже нельзя');
   });
 
   it('signed-in user: duration stepper, promo code, comment and confirm', async () => {

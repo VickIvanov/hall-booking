@@ -40,6 +40,7 @@ import {
   hallBodies,
   timezoneOptions,
   validateBusinessStep,
+  hallsStepValid,
   validateHallsStep,
   type DraftHall,
 } from './onboarding/model';
@@ -63,7 +64,9 @@ export function OnboardingPage() {
   const [bizErrors, setBizErrors] = useState<{ name?: string; slug?: string }>({});
 
   const [halls, setHalls] = useState<DraftHall[]>([{ name: 'Зал 1', price: 150_000 }]);
-  const [hallErrors, setHallErrors] = useState<(string | null)[]>([]);
+  // Errors appear after the first «Далее» and then follow the inputs live (fixed → gone, rows added/removed → kept in place).
+  const [hallsSubmitted, setHallsSubmitted] = useState(false);
+  const hallErrors = hallsSubmitted ? validateHallsStep(halls) : [];
 
   const [choice, setChoice] = useState<ScheduleChoice>('daily-9-23');
   const [schedule, setSchedule] = useState<WeekSchedule>(presetSchedule('daily-9-23'));
@@ -79,9 +82,8 @@ export function OnboardingPage() {
     if (!errors.name && !errors.slug) setStep(1);
   };
   const nextFromHalls = () => {
-    const errors = validateHallsStep(halls);
-    setHallErrors(errors);
-    if (errors.every((e) => e === null)) setStep(2);
+    setHallsSubmitted(true);
+    if (hallsStepValid(validateHallsStep(halls))) setStep(2);
   };
 
   const create = async () => {
@@ -201,7 +203,7 @@ export function OnboardingPage() {
                 </Text>
                 {halls.map((h, i) => (
                   <Stack key={i} gap={2}>
-                    <Group align="flex-end" wrap="nowrap">
+                    <Group align="flex-start" wrap="nowrap">
                       <TextInput
                         label={i === 0 ? 'Название зала' : undefined}
                         aria-label={`Название зала ${i + 1}`}
@@ -212,6 +214,7 @@ export function OnboardingPage() {
                         }}
                         style={{ flex: 1 }}
                         disabled={i < createdHalls.length}
+                        error={hallErrors[i]?.name}
                       />
                       <MoneyInput
                         label={i === 0 ? 'Цена за час' : undefined}
@@ -222,11 +225,14 @@ export function OnboardingPage() {
                         }
                         w={160}
                         disabled={i < createdHalls.length}
+                        error={hallErrors[i]?.price}
                       />
                       <ActionIcon
                         variant="subtle"
                         color="gray"
                         size="lg"
+                        // Inputs are top-aligned (errors grow below them); skip the first row's label height.
+                        mt={i === 0 ? 23 : 1}
                         aria-label={`Удалить зал ${i + 1}`}
                         disabled={halls.length === 1 || i < createdHalls.length}
                         onClick={() => setHalls((list) => list.filter((_, j) => j !== i))}
@@ -234,11 +240,6 @@ export function OnboardingPage() {
                         <IconTrash size={16} />
                       </ActionIcon>
                     </Group>
-                    {hallErrors[i] && (
-                      <Text size="xs" c="red">
-                        {hallErrors[i]}
-                      </Text>
-                    )}
                   </Stack>
                 ))}
                 <Group justify="space-between">

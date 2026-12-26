@@ -11,7 +11,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <MantineProvider theme={theme} defaultColorScheme="light">
       <DatesProvider settings={{ locale: 'ru', firstDayOfWeek: 1, weekendDays: [0, 6] }}>
-        <Notifications position="top-right" />
+        {/* Bottom-right: top-right toasts covered the right-side booking drawer's title, badges and close button. */}
+        <Notifications position="bottom-right" />
         <AuthProvider>{children}</AuthProvider>
       </DatesProvider>
     </MantineProvider>

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { LocalTime, LocalTimeEnd, Money, PriceInput, Uuid, Weekday } from './common';
+import { IsoDateTime, LocalTime, LocalTimeEnd, Money, PriceInput, Uuid, Weekday } from './common';
 
 /** One open interval of a hall on an ISO weekday, local time. closes_at may be "24:00". */
 export const WorkingHoursInterval = z
@@ -89,10 +89,32 @@ export const UpdateHallBody = z
   })
   .partial();
 export type UpdateHallBody = z.input<typeof UpdateHallBody>;
+/**
+ * A future live booking that no longer fits the hall after a change of its working hours, slot step, minimum
+ * duration or activity. It stays valid (nothing is cancelled automatically) — the admin should move or cancel it.
+ */
+export const AffectedBooking = z.object({
+  id: Uuid,
+  starts_at: IsoDateTime,
+  ends_at: IsoDateTime,
+  client_name: z.string(),
+  /** Which rule it breaks now: OUTSIDE_WORKING_HOURS | INVALID_DURATION | HALL_INACTIVE. */
+  code: z.string(),
+  message: z.string(),
+});
+export type AffectedBooking = z.infer<typeof AffectedBooking>;
+// PATCH /api/v1/businesses/:bid/halls/:id → UpdateHallResponse (HallDto + affected_bookings, empty when none)
+export const UpdateHallResponse = HallDto.extend({ affected_bookings: z.array(AffectedBooking).optional() });
+export type UpdateHallResponse = z.infer<typeof UpdateHallResponse>;
 // DELETE /api/v1/businesses/:bid/halls/:id → 204; hall with bookings → 409 HAS_DEPENDENTS (deactivate instead)
 
 // PUT /api/v1/businesses/:bid/halls/:id/working-hours  (replace all) → WorkingHoursResponse
 export const PutWorkingHoursBody = z.object({ intervals: WorkingHours });
 export type PutWorkingHoursBody = z.input<typeof PutWorkingHoursBody>;
-export const WorkingHoursResponse = z.object({ hall_id: Uuid, intervals: WorkingHours });
+export const WorkingHoursResponse = z.object({
+  hall_id: Uuid,
+  intervals: WorkingHours,
+  /** Future bookings outside the new hours (see AffectedBooking); always present in PUT responses. */
+  affected_bookings: z.array(AffectedBooking).optional(),
+});
 export type WorkingHoursResponse = z.infer<typeof WorkingHoursResponse>;

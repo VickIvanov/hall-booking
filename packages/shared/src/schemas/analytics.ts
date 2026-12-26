@@ -14,6 +14,12 @@ export const AnalyticsMetrics = z.object({
   booked_minutes: z.number().int(),
   open_minutes: z.number().int(),
   utilization: z.number().min(0).max(1),
+  /**
+   * Cancelled bookings that are still marked paid: collected money that has to be returned (not part of revenue /
+   * paid_revenue until the refund is recorded). Always present in responses.
+   */
+  refund_due: Money.optional(),
+  refund_due_count: z.number().int().optional(),
 });
 export type AnalyticsMetrics = z.infer<typeof AnalyticsMetrics>;
 export const AnalyticsResponse = z.object({

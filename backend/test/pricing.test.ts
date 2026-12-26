@@ -114,8 +114,7 @@ describe('price rules CRUD', () => {
   });
 
   it.each([
-    ['time_to before time_from', { time_from: '12:00', time_to: '10:00' }],
-    ['equal times', { time_from: '12:00', time_to: '12:00' }],
+    ['equal times (empty interval)', { time_from: '12:00', time_to: '12:00' }],
     ['bad weekday', { weekdays: [0] }],
     ['empty weekdays', { weekdays: [] }],
     ['24:00 as start', { time_from: '24:00', time_to: '24:00' }],
@@ -144,10 +143,68 @@ describe('price rules CRUD', () => {
       price_per_hour: 1000,
     });
     const res = await call(t, 'PATCH', apiPaths.priceRule(t.business.id, rule.json().id), {
-      time_from: '13:00',
+      time_from: '12:00',
     });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    // time_from after time_to is a night tariff across midnight, not an error.
+    const overnight = await call(t, 'PATCH', apiPaths.priceRule(t.business.id, rule.json().id), {
+      time_from: '22:00',
+    });
+    expect(overnight.statusCode).toBe(200);
+    expect(overnight.json()).toMatchObject({ time_from: '22:00', time_to: '12:00' });
+  });
+
+  it('a night tariff crosses midnight: Fri 22:00–02:00 prices Fri 22–24 and Sat 00–02', async () => {
+    const t = await tenant();
+    const night = await call(t, 'POST', apiPaths.priceRules(t.business.id), {
+      weekdays: [5],
+      time_from: '22:00',
+      time_to: '02:00',
+      price_per_hour: 50_000,
+    });
+    expect(night.statusCode, night.body).toBe(201);
+    expect(night.json()).toMatchObject({ time_from: '22:00', time_to: '02:00' });
+    const rules = (await call(t, 'GET', apiPaths.priceRules(t.business.id))).json().items;
+    const price = (from: string, to: string) =>
+      calculatePrice({
+        timezone: 'Europe/Moscow',
+        hall: { id: t.hall.id, base_price_per_hour: 100_000 },
+        starts_at: from,
+        ends_at: to,
+        rules,
+        discounts: [],
+      });
+    // 2030-01-11 is a Friday. 21:00 → 03:00 local: 1h base + 4h night + 1h base.
+    const p = price('2030-01-11T18:00:00Z', '2030-01-12T00:00:00Z');
+    expect(p.lines.map((l) => [l.minutes, l.price_per_hour])).toEqual([
+      [60, 100_000],
+      [120, 50_000],
+      [120, 50_000],
+      [60, 100_000],
+    ]);
+    expect(p.total).toBe(100_000 + 4 * 50_000 + 100_000);
+    // Saturday 22:00 is not covered (the rule starts on Fridays only); Saturday 01:00 is (it began on Friday).
+    expect(price('2030-01-12T19:00:00Z', '2030-01-12T20:00:00Z').total).toBe(100_000);
+    expect(price('2030-01-11T22:00:00Z', '2030-01-11T23:00:00Z').total).toBe(50_000);
+    // Sunday wraps to Monday.
+    const sunday = await call(t, 'POST', apiPaths.priceRules(t.business.id), {
+      weekdays: [7],
+      time_from: '23:00',
+      time_to: '01:00',
+      price_per_hour: 10_000,
+    });
+    expect(sunday.statusCode).toBe(201);
+    const all = (await call(t, 'GET', apiPaths.priceRules(t.business.id))).json().items;
+    const monday = calculatePrice({
+      timezone: 'Europe/Moscow',
+      hall: { id: t.hall.id, base_price_per_hour: 100_000 },
+      starts_at: '2030-01-13T21:00:00Z', // Mon 00:00 local
+      ends_at: '2030-01-13T22:00:00Z',
+      rules: all,
+      discounts: [],
+    });
+    expect(monday.total).toBe(10_000);
   });
 });
 

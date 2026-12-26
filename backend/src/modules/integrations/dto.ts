@@ -9,6 +9,7 @@ import type {
 import { apiPaths } from '@hb/shared';
 import type { Config } from '../../config';
 import { toIso } from '../../lib/mappers';
+import { PAUSED_UNTIL } from './delivery';
 
 export interface EndpointRow {
   id: string;
@@ -71,7 +72,8 @@ export function toDeliveryDto(row: DeliveryRow): WebhookDeliveryDto {
     booking_id: row.aggregate_id,
     status: row.status,
     attempts: row.attempts,
-    next_attempt_at: scheduled ? toIso(row.next_attempt_at) : null,
+    // Parked behind a paused endpoint → no scheduled time.
+    next_attempt_at: scheduled && row.next_attempt_at < PAUSED_UNTIL ? toIso(row.next_attempt_at) : null,
     last_attempt_at: toIso(row.last_attempt_at),
     last_status_code: row.last_status_code,
     last_error: row.last_error,

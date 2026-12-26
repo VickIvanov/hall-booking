@@ -76,8 +76,16 @@ describe('SlotGrid', () => {
 
     await user.click(slot('10:30'));
     expect(range()).toBe('none');
+    // The ignored tap is explained, and the style has its own legend entry.
+    expect(screen.getByTestId('slot-notice')).toHaveTextContent(
+      'С 10:30 нельзя начать — минимум 1 ч, а с 11:00 уже занято.',
+    );
+    expect(screen.getByText('Только окончание')).toBeInTheDocument();
+    await user.click(slot('12:30'));
+    expect(screen.getByTestId('slot-notice')).toHaveTextContent('а зал закрывается в 13:00');
 
     await user.click(slot('10:00'));
+    expect(screen.queryByTestId('slot-notice')).not.toBeInTheDocument();
     await user.click(slot('10:30'));
     expect(range()).toBe(`${SLOTS[2]!.starts_at}|60`);
   });

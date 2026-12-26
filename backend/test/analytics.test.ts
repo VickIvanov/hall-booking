@@ -62,7 +62,13 @@ describe('analytics (pure)', () => {
         total_price: 200_000,
         payment_status: 'paid',
       }), // 10-12
-      bk('h1', '2030-01-07T10:00:00Z', '2030-01-07T11:00:00Z', { status: 'cancelled', total_price: 50_000 }),
+      // cancelled while paid → money to return, not revenue
+      bk('h1', '2030-01-07T10:00:00Z', '2030-01-07T11:00:00Z', {
+        status: 'cancelled',
+        total_price: 50_000,
+        payment_status: 'paid',
+      }),
+      bk('h1', '2030-01-08T12:00:00Z', '2030-01-08T13:00:00Z', { status: 'cancelled', total_price: 7_000 }),
       bk('h1', '2030-01-08T08:00:00Z', '2030-01-08T09:30:00Z', { total_price: 150_000, status: 'pending' }),
       bk('h1', '2030-01-09T08:00:00Z', '2030-01-09T09:00:00Z'), // after period (Jan 9 local) → ignored
       bk('h1', '2030-01-06T20:00:00Z', '2030-01-06T20:59:00Z'), // Jan 6 23:00 local → before period
@@ -78,7 +84,9 @@ describe('analytics (pure)', () => {
       revenue: 350_000,
       paid_revenue: 200_000,
       bookings_count: 2,
-      cancelled_count: 1,
+      cancelled_count: 2,
+      refund_due: 50_000,
+      refund_due_count: 1,
       booked_minutes: 210,
       open_minutes: 1200,
       utilization: 0.175,
@@ -99,6 +107,7 @@ describe('analytics (pure)', () => {
         revenue: 200_000,
         booked_minutes: 120,
         cancelled_count: 1,
+        refund_due: 50_000,
         utilization: 0.2,
       }),
       expect.objectContaining({
@@ -153,6 +162,8 @@ describe('analytics (pure)', () => {
       paid_revenue: 0,
       bookings_count: 0,
       cancelled_count: 0,
+      refund_due: 0,
+      refund_due_count: 0,
       booked_minutes: 0,
       open_minutes: 0,
       utilization: 0,
@@ -268,6 +279,171 @@ describe('GET /businesses/:bid/analytics', () => {
       utilization: 0.2813,
     });
     expect(body.by_day).toEqual([expect.objectContaining({ date: '2030-01-07', revenue: 200_001 })]);
+  });
+
+  it('SQL aggregation equals the reference implementation (random bookings, DST zone, midnight crossings)', async () => {
+    const u = await createUser(ctx.db);
+    const { business, location } = await createBusiness(ctx.db, u.user.id, { timezone: 'Europe/Berlin' });
+    const halls = [
+      await createHall(ctx.db, business, location, { name: 'A' }),
+      await createHall(ctx.db, business, location, { name: 'B', hours: [] }),
+      await createHall(ctx.db, business, location, { name: 'C', is_active: false }),
+    ];
+    // Deterministic PRNG; Berlin DST change 2030-03-31 inside the period.
+    let seed = 42;
+    const rnd = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
+    const statuses = ['confirmed', 'pending', 'cancelled'] as const;
+    const payments = ['unpaid', 'paid', 'refunded'] as const;
+    const rows: AnalyticsBooking[] = [];
+    const base = Date.parse('2030-03-25T00:00:00Z');
+    for (let i = 0; i < 200; i += 1) {
+      const start = base + Math.floor(rnd() * 14 * 24 * 4) * 15 * 60_000;
+      const end = start + (1 + Math.floor(rnd() * 48)) * 15 * 60_000; // up to 12h, often across midnight
+      rows.push({
+        hall_id: halls[i % halls.length]!.id,
+        starts_at: new Date(start),
+        ends_at: new Date(end),
+        status: statuses[Math.floor(rnd() * 3)]!,
+        payment_status: payments[Math.floor(rnd() * 3)]!,
+        total_price: Math.floor(rnd() * 500_000),
+      });
+    }
+    // Live bookings of one hall must not overlap (exclusion constraint): clashing ones become cancelled.
+    const live: AnalyticsBooking[] = [];
+    for (const r of rows) {
+      if (r.status === 'cancelled') continue;
+      if (live.some((l) => l.hall_id === r.hall_id && l.starts_at < r.ends_at && r.starts_at < l.ends_at)) {
+        r.status = 'cancelled';
+      } else live.push(r);
+    }
+    await ctx.db
+      .insertInto('bookings')
+      .values(
+        rows.map((r) => ({
+          business_id: business.id,
+          hall_id: r.hall_id,
+          client_name: 'К',
+          client_phone: '+79990000000',
+          starts_at: r.starts_at,
+          ends_at: r.ends_at,
+          status: r.status,
+          payment_status: r.payment_status,
+          total_price: r.total_price,
+          source: 'admin' as const,
+          price_breakdown: '{}',
+          ...(r.status === 'cancelled' && { cancelled_at: new Date(), cancelled_by: 'admin' as const }),
+        })),
+      )
+      .execute();
+    const hours = await ctx.db.selectFrom('hall_working_hours').selectAll().execute();
+    for (const [from, to] of [
+      ['2030-03-25', '2030-04-07'],
+      ['2030-03-31', '2030-03-31'],
+      ['2030-03-28', '2030-04-02'],
+    ] as const) {
+      const res = await ctx.app.inject({
+        method: 'GET',
+        url: `${apiPaths.analytics(business.id)}?from=${from}&to=${to}`,
+        headers: u.headers,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      const shown = new Set(body.by_hall.map((h: { hall_id: string }) => h.hall_id));
+      const expected = computeAnalytics({
+        from,
+        to,
+        timezone: 'Europe/Berlin',
+        halls: halls
+          .filter((h) => shown.has(h.id))
+          .map((h) => ({
+            id: h.id,
+            name: h.name,
+            working_hours: hours
+              .filter((w) => w.hall_id === h.id)
+              .map((w) => ({
+                weekday: w.weekday,
+                opens_at: w.opens_at.slice(0, 5),
+                closes_at: w.closes_at.slice(0, 5),
+              })),
+          })),
+        bookings: rows,
+      });
+      expect(body.totals, `${from}..${to}`).toEqual(expected.totals);
+      expect(body.by_day).toEqual(expected.by_day);
+      expect(body.by_hall).toEqual(expected.by_hall);
+    }
+  });
+
+  it('a paid booking cancelled by the client is flagged for refund and reported, not silently dropped', async () => {
+    const owner = await createUser(ctx.db);
+    const client = await createUser(ctx.db, { name: 'Клиент' });
+    const { business, location } = await createBusiness(ctx.db, owner.user.id);
+    const hall = await createHall(ctx.db, business, location);
+    const day = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+    const created = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.publicBookings(business.slug),
+      headers: client.headers,
+      payload: {
+        hall_id: hall.id,
+        starts_at: new Date(`${day}T17:00:00+03:00`).toISOString(),
+        ends_at: new Date(`${day}T18:00:00+03:00`).toISOString(),
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().id as string;
+    const paid = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.bookingPaymentStatus(business.id, id),
+      headers: owner.headers,
+      payload: { payment_status: 'paid' },
+    });
+    expect(paid.statusCode, paid.body).toBe(200);
+    expect(paid.json().refund_due).toBe(false);
+    const cancel = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.myBookingCancel(id),
+      headers: client.headers,
+    });
+    expect(cancel.statusCode, cancel.body).toBe(200);
+    expect(cancel.json()).toMatchObject({ status: 'cancelled', payment_status: 'paid', refund_due: true });
+
+    const analytics = await ctx.app.inject({
+      method: 'GET',
+      url: `${apiPaths.analytics(business.id)}?from=${day}&to=${day}`,
+      headers: owner.headers,
+    });
+    expect(analytics.json().totals).toMatchObject({
+      paid_revenue: 0,
+      cancelled_count: 1,
+      refund_due: created.json().total_price,
+      refund_due_count: 1,
+    });
+    const from = encodeURIComponent(new Date(`${day}T00:00:00+03:00`).toISOString());
+    const to = encodeURIComponent(new Date(`${day}T23:59:00+03:00`).toISOString());
+    const list = await ctx.app.inject({
+      method: 'GET',
+      url: `${apiPaths.bookings(business.id)}?from=${from}&to=${to}&refund_due=true`,
+      headers: owner.headers,
+    });
+    expect(list.json().items.map((b: { id: string; refund_due: boolean }) => [b.id, b.refund_due])).toEqual([
+      [id, true],
+    ]);
+
+    // Recording the refund clears the flag and the metric.
+    const refunded = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.bookingPaymentStatus(business.id, id),
+      headers: owner.headers,
+      payload: { payment_status: 'refunded' },
+    });
+    expect(refunded.json().refund_due).toBe(false);
+    const after = await ctx.app.inject({
+      method: 'GET',
+      url: `${apiPaths.analytics(business.id)}?from=${day}&to=${day}`,
+      headers: owner.headers,
+    });
+    expect(after.json().totals).toMatchObject({ refund_due: 0, refund_due_count: 0 });
   });
 
   it('validates the period', async () => {

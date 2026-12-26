@@ -22,6 +22,11 @@ export interface SlotRules {
   stepMin: number;
   /** Minimum booking duration in minutes (hall.min_duration_min). */
   minDurationMin: number;
+  /**
+   * Slots at index ≥ this one belong to the following night (see `nightContinuation`): they can extend a
+   * selection past midnight but never start one. Default: every slot can start.
+   */
+  startableCount?: number;
 }
 
 export type SlotState =
@@ -53,8 +58,64 @@ export function freeRunLength(slots: readonly AvailabilitySlot[], from: number):
   return n;
 }
 
+const startAllowed = (index: number, rules: SlotRules) =>
+  rules.startableCount === undefined || index < rules.startableCount;
+
 export function canStartAt(slots: readonly AvailabilitySlot[], index: number, rules: SlotRules): boolean {
-  return freeRunLength(slots, index) >= minSlots(rules);
+  return startAllowed(index, rules) && freeRunLength(slots, index) >= minSlots(rules);
+}
+
+/**
+ * Slots of the next local day that directly continue `day` past midnight: the contiguous run of available slots
+ * starting exactly where the day's last slot ends (hall open until 24:00 and from 00:00), capped at `maxMinutes`.
+ * Appended to the day's grid they let a late-evening booking end after midnight, as the server allows.
+ */
+export function nightContinuation(
+  day: readonly AvailabilitySlot[],
+  nextDay: readonly AvailabilitySlot[],
+  maxMinutes = 6 * 60,
+): AvailabilitySlot[] {
+  const last = day[day.length - 1];
+  if (!last) return [];
+  let end = ms(last.ends_at);
+  const limit = end + maxMinutes * 60_000;
+  const out: AvailabilitySlot[] = [];
+  for (const slot of nextDay) {
+    if (ms(slot.starts_at) !== end || !slot.available || ms(slot.ends_at) > limit) break;
+    out.push(slot);
+    end = ms(slot.ends_at);
+  }
+  return out;
+}
+
+export type IgnoredTapReason =
+  /** The slot belongs to the next day (after midnight): it can only end a selection. */
+  | { kind: 'next-day' }
+  /** Too little free time follows; `next` is the slot right after the free run (busy/closed), or null at the end. */
+  | { kind: 'too-short'; runEndsAt: string; next: AvailabilitySlot | null };
+
+/**
+ * Why a tap on an AVAILABLE slot would not change the selection (so the UI can explain it), or null when the tap
+ * does something (starts, extends or clears a selection) or the slot is unavailable.
+ */
+export function ignoredTapReason(
+  slots: readonly AvailabilitySlot[],
+  current: Selection | null,
+  index: number,
+  rules: SlotRules,
+): IgnoredTapReason | null {
+  const slot = slots[index];
+  if (!slot || !slot.available) return null;
+  const resolved = resolveSelection(slots, current, rules);
+  if (resolved) {
+    const offset = index - resolved.index;
+    if (offset === 0 || (offset > 0 && offset < resolved.maxCount)) return null;
+  }
+  if (canStartAt(slots, index, rules)) return null;
+  if (!startAllowed(index, rules)) return { kind: 'next-day' };
+  const run = freeRunLength(slots, index);
+  const lastFree = slots[index + run - 1]!;
+  return { kind: 'too-short', runEndsAt: lastFree.ends_at, next: slots[index + run] ?? null };
 }
 
 export function indexOfStart(slots: readonly AvailabilitySlot[], start: string): number {
@@ -70,7 +131,7 @@ export function resolveSelection(
 ): (Selection & { index: number; maxCount: number }) | null {
   if (!sel) return null;
   const index = indexOfStart(slots, sel.start);
-  if (index < 0) return null;
+  if (index < 0 || !startAllowed(index, rules)) return null;
   const maxCount = freeRunLength(slots, index);
   if (sel.count < minSlots(rules) || sel.count > maxCount) return null;
   return { ...sel, index, maxCount };
@@ -137,7 +198,7 @@ export function slotStates(
   return slots.map((s, i) => {
     if (resolved && i >= resolved.index && i < resolved.index + resolved.count) return 'selected';
     if (!s.available) return 'unavailable';
-    return run[i]! >= min ? 'startable' : 'tail';
+    return run[i]! >= min && startAllowed(i, rules) ? 'startable' : 'tail';
   });
 }
 

@@ -40,12 +40,21 @@ const priceRuleFields = {
   price_per_hour: PriceInput,
   priority: z.number().int().default(0),
 };
-export const CreatePriceRuleBody = z.object(priceRuleFields).refine((r) => r.time_to > r.time_from, {
-  message: 'Конец интервала должен быть позже начала',
-  path: ['time_to'],
-});
+/** An empty interval (00:00–24:00 is a whole day, not empty). */
+const sameTimeOfDay = (from: string, to: string) => from === to;
+
+/**
+ * time_to < time_from is a night tariff crossing midnight: e.g. 22:00–02:00 on Friday covers Fri 22:00–24:00 and
+ * Sat 00:00–02:00 (weekdays name the day the interval STARTS on).
+ */
+export const CreatePriceRuleBody = z
+  .object(priceRuleFields)
+  .refine((r) => !sameTimeOfDay(r.time_from, r.time_to), {
+    message: 'Начало и конец интервала совпадают (ночной тариф задайте, например, как 22:00–02:00)',
+    path: ['time_to'],
+  });
 export type CreatePriceRuleBody = z.input<typeof CreatePriceRuleBody>;
-// PATCH: partial; server re-validates time_to > time_from after merge (→ 400 VALIDATION_ERROR)
+// PATCH: partial; server re-validates time_to ≠ time_from after merge (→ 400 VALIDATION_ERROR)
 export const UpdatePriceRuleBody = z
   .object({
     hall_id: Uuid.nullable(),

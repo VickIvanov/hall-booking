@@ -32,6 +32,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { isApiError } from '../api/client';
 import { useAuth } from '../auth/useAuth';
 import { useBusiness } from './api/business';
+import { formatPhone } from '../lib/phone';
 import { publicLink } from './lib/publicLink';
 import { useBid } from './useBid';
 
@@ -115,7 +116,7 @@ export function AdminLayout() {
               </Button>
             )}
             <Text size="sm" c="dimmed" visibleFrom="md">
-              {auth.user?.phone}
+              {auth.user ? formatPhone(auth.user.phone) : null}
             </Text>
             <Button
               size="xs"

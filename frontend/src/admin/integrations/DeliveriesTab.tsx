@@ -5,6 +5,7 @@ import {
   Code,
   Group,
   Modal,
+  Paper,
   ScrollArea,
   Select,
   Stack,
@@ -12,6 +13,7 @@ import {
   Text,
   Tooltip,
 } from '@mantine/core';
+import { useMediaQuery } from '@mantine/hooks';
 import { IconRefresh } from '@tabler/icons-react';
 import type { DeliveryStatus, WebhookDeliveryDto } from '@hb/shared';
 import { formatDateTime } from '../../lib/format';
@@ -35,6 +37,32 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
 
   const doRetry = (d: WebhookDeliveryDto) =>
     retry.mutate(d.id, { onSuccess: () => notifySuccess('Доставка поставлена в очередь') });
+  // Phones: cards instead of a 900px table, so status, error and «Повторить» are visible without swiping.
+  const isPhone = useMediaQuery('(max-width: 47.99em)');
+  const retryButton = (d: WebhookDeliveryDto) =>
+    (d.status === 'failed' || d.status === 'dead') && (
+      <Button
+        size="compact-xs"
+        variant="light"
+        leftSection={<IconRefresh size={12} />}
+        onClick={() => doRetry(d)}
+        loading={retry.isPending && retry.variables === d.id}
+      >
+        Повторить
+      </Button>
+    );
+  const statusCell = (d: WebhookDeliveryDto) => (
+    <Stack gap={0}>
+      <Badge variant="light" color={DELIVERY_STATUS[d.status].color} size="sm">
+        {DELIVERY_STATUS[d.status].label}
+      </Badge>
+      {d.status === 'failed' && d.next_attempt_at && (
+        <Text size="xs" c="dimmed">
+          повтор {formatDateTime(d.next_attempt_at, tz)}
+        </Text>
+      )}
+    </Stack>
+  );
 
   return (
     <Stack>
@@ -76,6 +104,48 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
             title="Доставок пока нет"
             description="Создайте или измените бронирование — событие появится здесь через несколько секунд."
           />
+        ) : isPhone ? (
+          <Stack gap="xs">
+            {(deliveries.data ?? []).map((d) => (
+              <Paper
+                key={d.id}
+                withBorder
+                p="sm"
+                data-testid="delivery-card"
+                style={{ cursor: 'pointer' }}
+                onClick={() => setDetailId(d.id)}
+              >
+                <Group justify="space-between" align="flex-start" wrap="nowrap" gap="xs">
+                  <Stack gap={4} style={{ minWidth: 0 }}>
+                    <Group gap={6}>
+                      <Badge variant="outline" size="sm">
+                        {EVENT_LABEL[d.event_type]}
+                      </Badge>
+                      {statusCell(d)}
+                    </Group>
+                    <Text size="xs" c="dimmed">
+                      {formatDateTime(d.created_at, tz)} · {d.endpoint_name} · бронь{' '}
+                      <Text span ff="monospace" inherit>
+                        {shortId(d.booking_id)}
+                      </Text>{' '}
+                      · попыток: {d.attempts}
+                    </Text>
+                    {d.last_status_code !== null && (
+                      <Text size="xs" c={d.last_status_code < 300 ? 'teal' : 'red'}>
+                        HTTP {d.last_status_code}
+                      </Text>
+                    )}
+                    {d.last_error && (
+                      <Text size="xs" c="red" style={{ overflowWrap: 'anywhere' }}>
+                        {d.last_error}
+                      </Text>
+                    )}
+                  </Stack>
+                  <div onClick={(e) => e.stopPropagation()}>{retryButton(d)}</div>
+                </Group>
+              </Paper>
+            ))}
+          </Stack>
         ) : (
           <Table.ScrollContainer minWidth={900}>
             <Table striped highlightOnHover verticalSpacing="xs" fz="sm">
@@ -93,7 +163,6 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
               </Table.Thead>
               <Table.Tbody>
                 {(deliveries.data ?? []).map((d) => {
-                  const st = DELIVERY_STATUS[d.status];
                   return (
                     <Table.Tr key={d.id} style={{ cursor: 'pointer' }} onClick={() => setDetailId(d.id)}>
                       <Table.Td>{formatDateTime(d.created_at, tz)}</Table.Td>
@@ -104,18 +173,7 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
                       </Table.Td>
                       <Table.Td ff="monospace">{shortId(d.booking_id)}</Table.Td>
                       <Table.Td>{d.endpoint_name}</Table.Td>
-                      <Table.Td>
-                        <Stack gap={0}>
-                          <Badge variant="light" color={st.color} size="sm">
-                            {st.label}
-                          </Badge>
-                          {d.status === 'failed' && d.next_attempt_at && (
-                            <Text size="xs" c="dimmed">
-                              повтор {formatDateTime(d.next_attempt_at, tz)}
-                            </Text>
-                          )}
-                        </Stack>
-                      </Table.Td>
+                      <Table.Td>{statusCell(d)}</Table.Td>
                       <Table.Td ta="right">{d.attempts}</Table.Td>
                       <Table.Td maw={220}>
                         {d.last_status_code !== null && (
@@ -131,19 +189,7 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
                           </Tooltip>
                         )}
                       </Table.Td>
-                      <Table.Td onClick={(e) => e.stopPropagation()}>
-                        {(d.status === 'failed' || d.status === 'dead') && (
-                          <Button
-                            size="compact-xs"
-                            variant="light"
-                            leftSection={<IconRefresh size={12} />}
-                            onClick={() => doRetry(d)}
-                            loading={retry.isPending && retry.variables === d.id}
-                          >
-                            Повторить
-                          </Button>
-                        )}
-                      </Table.Td>
+                      <Table.Td onClick={(e) => e.stopPropagation()}>{retryButton(d)}</Table.Td>
                     </Table.Tr>
                   );
                 })}

@@ -12,7 +12,17 @@ import { AdminLayout } from '../AdminLayout';
 import { apiError, mockApi, ok } from './mockApi';
 import { BID, breakdown, business, hall, HALL_A, LOC } from './fixtures';
 
-afterEach(() => vi.unstubAllGlobals());
+const realMatchMedia = window.matchMedia;
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.matchMedia = realMatchMedia;
+});
+
+/** Pretends the viewport is a phone (< sm): `max-width` media queries match. */
+function phoneWidth() {
+  window.matchMedia = (query: string) =>
+    ({ ...realMatchMedia(query), matches: query.includes('max-width') }) as MediaQueryList;
+}
 
 const EP = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
@@ -26,6 +36,39 @@ function renderAt(path: string, element: React.ReactElement, route: string) {
 }
 
 describe('PricingPage', () => {
+  it('on phones tariff rules are cards with price and edit/delete actions, not a wide table', async () => {
+    phoneWidth();
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.priceRules(BID)}`]: () =>
+        ok({
+          items: [
+            {
+              id: 'r1',
+              hall_id: null,
+              name: 'Вечер',
+              weekdays: [1, 2, 3, 4, 5],
+              time_from: '18:00',
+              time_to: '23:00',
+              price_per_hour: 200_000,
+              priority: 3,
+            },
+          ],
+        }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/pricing', <PricingPage />, `/admin/${BID}/pricing`);
+    const card = await screen.findByTestId('rule-card');
+    expect(card).toHaveTextContent('Вечер');
+    expect(card).toHaveTextContent(/2\s000\s₽ \/ час/);
+    expect(card).toHaveTextContent('Пн–Пт, 18:00–23:00 · приоритет 3');
+    expect(within(card).getByRole('button', { name: 'Изменить тариф' })).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: /Удалить/ })).toBeInTheDocument();
+    await user.click(within(card).getByRole('button', { name: 'Изменить тариф' }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
   it('rules: validation, create with weekday presets, price grid preview', async () => {
     const api = mockApi({
       [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
@@ -335,6 +378,43 @@ describe('IntegrationsPage', () => {
     expect((await screen.findAllByText(/HTTP 500/)).length).toBeGreaterThan(0);
     expect(screen.getByRole('table')).toHaveTextContent('Не доставлено');
     await user.click(screen.getByRole('button', { name: 'Повторить' }));
+    await waitFor(() =>
+      expect(api.callsTo('POST', apiPaths.deliveryRetry(BID, delivery.id))).toHaveLength(1),
+    );
+  });
+
+  it('on phones the deliveries log is a list of cards with status, error and «Повторить» visible', async () => {
+    const delivery = {
+      id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      endpoint_id: EP,
+      endpoint_name: 'amoCRM',
+      event_id: '99999999-9999-4999-8999-999999999999',
+      event_type: 'booking.created',
+      booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
+      status: 'dead',
+      attempts: 8,
+      next_attempt_at: null,
+      last_attempt_at: '2029-01-01T00:00:00Z',
+      last_status_code: 500,
+      last_error: 'connect ECONNREFUSED',
+      delivered_at: null,
+      created_at: '2029-01-01T00:00:00Z',
+    };
+    phoneWidth();
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.deliveries(BID)}`]: () => ok({ items: [delivery] }),
+      [`POST ${apiPaths.deliveryRetry(BID, delivery.id)}`]: () => ok({ ...delivery, status: 'pending' }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=deliveries`);
+    const card = await screen.findByTestId('delivery-card');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(card).toHaveTextContent('Не доставлено');
+    expect(card).toHaveTextContent('попыток: 8');
+    expect(card).toHaveTextContent('connect ECONNREFUSED');
+    await user.click(within(card).getByRole('button', { name: 'Повторить' }));
     await waitFor(() =>
       expect(api.callsTo('POST', apiPaths.deliveryRetry(BID, delivery.id))).toHaveLength(1),
     );

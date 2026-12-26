@@ -166,7 +166,9 @@ describe('tenant isolation', () => {
       url: apiPaths.halls('nope'),
       headers: userA.headers,
     });
-    expect([400, 404]).toContain(garbage.statusCode);
+    // A malformed id never reaches the tenant check: 400 VALIDATION_ERROR (same for every route).
+    expect(garbage.statusCode).toBe(400);
+    expect(garbage.json().error.code).toBe('VALIDATION_ERROR');
     for (const c of foreignBidCases) {
       const anon = await ctx.app.inject({
         method: c.method,
@@ -231,7 +233,9 @@ describe('tenant isolation', () => {
       url: `${apiPaths.halls(A.business.id)}?location_id=${B.location.id}`,
       headers: userA.headers,
     });
-    expect(filtered.json().items).toEqual([]);
+    // A foreign id in a filter is treated like a foreign id in a path (one contract, see lib/owned.ts).
+    expect(filtered.statusCode).toBe(404);
+    expect(filtered.json().error.code).toBe('NOT_FOUND');
     const locs = await ctx.app.inject({
       method: 'GET',
       url: apiPaths.locations(A.business.id),

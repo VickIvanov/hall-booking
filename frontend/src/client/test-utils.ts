@@ -26,7 +26,7 @@ export function at(hm: string, date = DATE): string {
 export function makeSlots(
   from: string,
   to: string,
-  opts: { step?: number; unavailable?: string[]; price?: (hm: string) => number } = {},
+  opts: { step?: number; unavailable?: string[]; price?: (hm: string) => number; date?: string } = {},
 ): AvailabilitySlot[] {
   const step = opts.step ?? 30;
   const toMin = (hm: string) => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5));
@@ -36,8 +36,8 @@ export function makeSlots(
   for (let t = toMin(from); t + step <= toMin(to); t += step) {
     const hm = toHm(t);
     slots.push({
-      starts_at: at(hm),
-      ends_at: at(toHm(t + step)),
+      starts_at: at(hm, opts.date),
+      ends_at: at(toHm(t + step), opts.date),
       available: !(opts.unavailable ?? []).includes(hm),
       price_per_hour: opts.price ? opts.price(hm) : 150000,
     });

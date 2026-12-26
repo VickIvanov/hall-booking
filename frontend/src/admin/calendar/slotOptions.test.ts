@@ -142,3 +142,55 @@ describe('nowMinutesFor', () => {
     expect(m).toBeLessThan(1440);
   });
 });
+
+describe('computeSlotOptions across midnight', () => {
+  // Tue 18:00–24:00, Wed 00:00–03:00 (2030-01-08 is a Tuesday).
+  const night = hall({
+    slot_step_min: 30,
+    min_duration_min: 60,
+    working_hours: [
+      { weekday: 2, opens_at: '18:00', closes_at: '24:00' },
+      { weekday: 3, opens_at: '00:00', closes_at: '03:00' },
+    ],
+  });
+  const TUE = '2030-01-08';
+
+  it('lets a late booking continue into the next day while the hall stays open', () => {
+    const r = computeSlotOptions({
+      halls: [night],
+      value: { hallId: HALL_A, date: TUE, start: 23 * 60, duration: 120 },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    expect(r.problem).toBeNull();
+    expect(r.durations).toContain(120); // 23:00 → 01:00
+    expect(r.durations.at(-1)).toBe(4 * 60); // until Wed 03:00
+    expect(r.starts).toContain(23 * 60 + 30); // 23:30 + 1 h fits only by crossing midnight
+    expect(r.starts.every((s) => s < 1440)).toBe(true); // starts stay on the chosen date
+  });
+
+  it('a booking after midnight on the next day limits the crossing duration', () => {
+    const wedBooking = booking({ starts_at: '2030-01-08T22:00:00Z', ends_at: '2030-01-08T23:00:00Z' }); // Wed 01–02 MSK
+    const r = computeSlotOptions({
+      halls: [night],
+      value: { hallId: HALL_A, date: TUE, start: 23 * 60, duration: null },
+      bookings: [wedBooking],
+      tz: MSK,
+      now,
+    });
+    expect(r.durations.at(-1)).toBe(120);
+  });
+
+  it('does not continue when the next day does not open at 00:00', () => {
+    const r = computeSlotOptions({
+      halls: [hall({ working_hours: [{ weekday: 2, opens_at: '18:00', closes_at: '24:00' }] })],
+      value: { hallId: HALL_A, date: TUE, start: 23 * 60, duration: null },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    expect(r.durations).toEqual([60]);
+    expect(r.starts).not.toContain(23 * 60 + 30);
+  });
+});

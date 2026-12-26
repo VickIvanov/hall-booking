@@ -9,13 +9,17 @@ import {
   IdParams,
   PutWorkingHoursBody,
   UpdateHallBody,
+  UpdateHallResponse,
   WorkingHoursResponse,
+  type AffectedBooking,
 } from '@hb/shared';
 import type { DbOrTrx } from '../../db/index';
 import type { Hall } from '../../db/types';
 import { getBusiness } from '../../lib/business-guard';
 import { errors } from '../../lib/errors';
+import { assertOwnedId } from '../../lib/owned';
 import { withTx } from '../../lib/tx';
+import { strandedBookings } from '../bookings/validation';
 import { toHallDto } from './mappers';
 import { assertNoOverlaps, loadWorkingHours, replaceWorkingHours } from './working-hours';
 
@@ -50,6 +54,23 @@ async function hallDto(db: DbOrTrx, hall: Hall): Promise<HallDto> {
   return toHallDto(hall, hours.get(hall.id) ?? []);
 }
 
+/** Future bookings the hall's new settings no longer admit (reported, never changed automatically). */
+async function affectedBookings(
+  db: DbOrTrx,
+  business: { id: string; timezone: string },
+  hallId: string,
+  now: Date,
+): Promise<AffectedBooking[]> {
+  return (await strandedBookings(db, business, hallId, now)).map(({ booking, violation }) => ({
+    id: booking.id,
+    starts_at: booking.starts_at.toISOString(),
+    ends_at: booking.ends_at.toISOString(),
+    client_name: booking.client_name,
+    code: violation.code,
+    message: violation.message,
+  }));
+}
+
 /** /businesses/:bid/halls[/:id[/working-hours]] — registered inside businesses.ts. */
 export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get(
@@ -67,6 +88,7 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
       const business = getBusiness(req);
       let q = app.db.selectFrom('halls').selectAll().where('business_id', '=', business.id);
       if (!req.query.include_inactive) q = q.where('is_active', '=', true);
+      await assertOwnedId(app.db, 'locations', business.id, req.query.location_id);
       if (req.query.location_id) q = q.where('location_id', '=', req.query.location_id);
       const halls = await q.orderBy('sort_order').orderBy('name').orderBy('id').execute();
       const hours = await loadWorkingHours(
@@ -123,11 +145,11 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
     '/businesses/:bid/halls/:id',
     {
       preHandler: app.requireBusiness,
-      schema: { ...secured, params: IdParams, body: UpdateHallBody, response: { 200: HallDto } },
+      schema: { ...secured, params: IdParams, body: UpdateHallBody, response: { 200: UpdateHallResponse } },
     },
     async (req) => {
       const business = getBusiness(req);
-      return withTx(app.db, async (trx) => {
+      return withTx(app.db, async (trx): Promise<UpdateHallResponse> => {
         const current = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         if (req.body.location_id) await assertLocation(trx, business.id, req.body.location_id);
         const changes = Object.fromEntries(Object.entries(req.body).filter(([, v]) => v !== undefined));
@@ -141,7 +163,10 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
                 .where('business_id', '=', business.id)
                 .returningAll()
                 .executeTakeFirstOrThrow();
-        return hallDto(trx, hall);
+        return {
+          ...(await hallDto(trx, hall)),
+          affected_bookings: await affectedBookings(trx, business, hall.id, app.clock.now()),
+        };
       });
     },
   );
@@ -196,7 +221,11 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
         // Row lock serializes concurrent replacements of the same hall's schedule.
         const hall = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         const intervals = await replaceWorkingHours(trx, hall.id, req.body.intervals);
-        return { hall_id: hall.id, intervals };
+        return {
+          hall_id: hall.id,
+          intervals,
+          affected_bookings: await affectedBookings(trx, business, hall.id, app.clock.now()),
+        };
       });
     },
   );

@@ -16,3 +16,8 @@ export const hoursLabel = (h: number) => `${h} ${plural(h, ['час', 'часа'
 /** «Вторая локация, ул. 1» — location name and address when both exist. */
 export const locationLabel = (l: { name: string; address: string | null }) =>
   l.address ? `${l.name}, ${l.address}` : l.name;
+
+/** True when the online-cancel deadline (start − policy hours) of a booking starting at `startsAt` has passed. */
+export function cancelDeadlinePassed(startsAt: string, policyHours: number, now = Date.now()): boolean {
+  return policyHours > 0 && Date.parse(startsAt) - policyHours * 3_600_000 <= now;
+}

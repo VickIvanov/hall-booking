@@ -19,6 +19,9 @@ import classes from './calendar.module.css';
 const ROW_HEIGHT = 28;
 const HALL_COL_WIDTH = 168;
 const TIME_COL_WIDTH = 56;
+/** Cancelled bookings are thin strips at the right edge of the column so the freed cells stay clickable. */
+const CANCELLED_STRIP_WIDTH = 12;
+const CANCELLED_STRIP_GAP = 2;
 
 /** Day view: one column per hall, rows every grid step; free cells clickable, bookings positioned absolutely. */
 export function DayGrid({
@@ -54,11 +57,14 @@ export function DayGrid({
     const columns = halls.map((hall) => {
       const list = byHall.get(hall.id) ?? [];
       const active = list.filter((b) => b.status !== 'cancelled');
+      const cancelled = list.filter((b) => b.status === 'cancelled');
       return {
         hall,
         open: openRangesFor(hall, date),
         busy: ranges(active),
-        blocks: layoutBookings(list, date, tz, window, pxPerMin),
+        // Active bookings get the full width; cancelled ones never take a lane from them (they are strips).
+        blocks: layoutBookings(active, date, tz, window, pxPerMin),
+        cancelledBlocks: layoutBookings(cancelled, date, tz, window, pxPerMin),
       };
     });
     return { window, rows, columns };
@@ -104,7 +110,7 @@ export function DayGrid({
           </span>
         </div>
 
-        {model.columns.map(({ hall, open, busy, blocks }) => (
+        {model.columns.map(({ hall, open, busy, blocks, cancelledBlocks }) => (
           <div
             key={hall.id}
             className={classes.column}
@@ -146,8 +152,32 @@ export function DayGrid({
                 </div>
               );
             })}
+            {cancelledBlocks.map((b) => {
+              const bk = b.booking;
+              const label = `Отменено: ${bk.client_name}, ${formatTime(bk.starts_at, tz)}–${formatTime(bk.ends_at, tz)}`;
+              return (
+                <Tooltip key={bk.id} label={label} withArrow position="left">
+                  <button
+                    type="button"
+                    className={classes.cancelledStrip}
+                    style={{
+                      top: b.top + 1,
+                      height: b.height - 2,
+                      right: CANCELLED_STRIP_GAP + b.lane * (CANCELLED_STRIP_WIDTH + CANCELLED_STRIP_GAP),
+                      width: CANCELLED_STRIP_WIDTH,
+                    }}
+                    onClick={() => onOpen(bk)}
+                    aria-label={label}
+                    data-testid="cancelled-block"
+                  />
+                </Tooltip>
+              );
+            })}
             {blocks.map((b) => {
-              const width = 100 / b.lanes;
+              // Keep the cancelled strips visible next to active bookings that reuse the freed time.
+              const reserve =
+                cancelledBlocks.length > 0 ? CANCELLED_STRIP_WIDTH + 2 * CANCELLED_STRIP_GAP : 0;
+              const lane = `(100% - ${reserve}px) / ${b.lanes}`;
               const bk = b.booking;
               const compact = b.height < 40;
               return (
@@ -158,8 +188,8 @@ export function DayGrid({
                   style={{
                     top: b.top + 1,
                     height: b.height - 2,
-                    left: `calc(${b.lane * width}% + 3px)`,
-                    width: `calc(${width}% - 6px)`,
+                    left: `calc(${lane} * ${b.lane} + 3px)`,
+                    width: `calc(${lane} - 6px)`,
                   }}
                   onClick={() => onOpen(bk)}
                   aria-label={`${bk.client_name}, ${formatTime(bk.starts_at, tz)}–${formatTime(bk.ends_at, tz)}`}

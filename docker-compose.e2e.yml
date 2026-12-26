@@ -6,8 +6,10 @@ x-e2e-env: &e2e-env
   PUBLIC_API_URL: http://localhost:18080
   # the integrations spec runs its own mock CRM on a random port of the host (reached via host.docker.internal)
   WEBHOOK_ALLOWED_URL_PREFIXES: http://mock-crm:4000/webhooks/,http://host.docker.internal:*/webhooks/
-  # a whole test run logs in many times from one address
+  # a whole test run logs in many times (and signs up many users) from one address
   RATE_LIMIT_STORE: memory
+  SIGNUPS_PER_IP_PER_HOUR: '100000'
+  OTP_REQUESTS_PER_IP: '100000'
   # fast retries so the dead-letter spec does not wait ~20 min (production defaults: 8 attempts, 10 s base)
   WEBHOOK_MAX_ATTEMPTS: '3'
   WEBHOOK_BACKOFF_BASE_MS: '4000'

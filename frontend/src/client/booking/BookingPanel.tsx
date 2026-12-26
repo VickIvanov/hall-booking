@@ -22,9 +22,10 @@ import { errorMessage, isApiError } from '../../api/client';
 import { useAuth } from '../../auth/useAuth';
 import { PhoneLoginForm } from '../../components/PhoneLoginForm';
 import { formatDate, formatRub, formatTime } from '../../lib/format';
+import { formatPhone } from '../../lib/phone';
 import { clientApi, clientKeys } from '../api';
-import { CancelPolicyText } from '../CancelPolicyText';
-import { capitalize } from '../text';
+import { CancelPolicyText, NoOnlineCancelText } from '../CancelPolicyText';
+import { cancelDeadlinePassed, capitalize } from '../text';
 import { formatDuration, type SelectionRange } from './slots';
 
 interface BookingPanelProps {
@@ -93,6 +94,7 @@ export function BookingPanel(props: BookingPanelProps) {
   });
 
   const total = currentQuote?.total ?? props.estimate;
+  const noOnlineCancel = cancelDeadlinePassed(range.starts_at, business.cancel_policy_hours);
   const promoError = currentQuote?.promo_error ?? null;
 
   return (
@@ -174,6 +176,12 @@ export function BookingPanel(props: BookingPanelProps) {
         </Text>
       </Group>
 
+      {noOnlineCancel && (
+        <Alert color="orange" icon={<IconAlertCircle size={18} />} p="xs" data-testid="no-online-cancel">
+          <NoOnlineCancelText hours={business.cancel_policy_hours} />
+        </Alert>
+      )}
+
       <Divider />
       {auth.isLoading ? (
         <Center py="md">
@@ -228,7 +236,8 @@ export function BookingPanel(props: BookingPanelProps) {
               Забронировать{total != null && currentQuote ? ` за ${formatRub(total)}` : ''}
             </Button>
             <Text size="xs" c="dimmed" ta="center">
-              Вы бронируете как {auth.user?.phone}. <CancelPolicyText hours={business.cancel_policy_hours} />
+              Вы бронируете как {auth.user ? formatPhone(auth.user.phone) : ''}.{' '}
+              {!noOnlineCancel && <CancelPolicyText hours={business.cancel_policy_hours} />}
             </Text>
           </Stack>
         </form>

@@ -60,6 +60,8 @@ export const MyBookingDto = z.object({
   /** starts_at - cancel_policy_hours; null when already cancelled. */
   cancel_deadline: IsoDateTime.nullable(),
   cancelled_at: IsoDateTime.nullable(),
+  /** Cancelled while paid: the studio owes the client a refund (always present in responses). */
+  refund_due: z.boolean().optional(),
   created_at: IsoDateTime,
 });
 export type MyBookingDto = z.infer<typeof MyBookingDto>;

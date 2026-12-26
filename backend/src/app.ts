@@ -16,6 +16,7 @@ import type { Clock } from './types/fastify';
 import { authPlugin } from './lib/auth';
 import { businessGuardPlugin } from './lib/business-guard';
 import { registerErrorHandler } from './lib/error-handler';
+import { createLimiters } from './lib/limiters';
 import { pgRateLimitStore } from './lib/rate-limit-store';
 import authRoutes from './modules/auth/routes';
 import businessRoutes from './modules/businesses/routes';
@@ -60,6 +61,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
     global: false,
     ...(opts.config.RATE_LIMIT_STORE === 'postgres' && { store: pgRateLimitStore(opts.db) }),
   });
+  app.decorate('limiters', createLimiters(app));
 
   await app.register(swagger, {
     openapi: {

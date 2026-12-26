@@ -23,6 +23,7 @@ import type { BookingStatus, MyBookingDto, PaymentStatus } from '@hb/shared';
 import { errorMessage, isApiError } from '../api/client';
 import { useAuth } from '../auth/useAuth';
 import { formatDate, formatDateTime, formatRub, formatTime } from '../lib/format';
+import { formatPhone } from '../lib/phone';
 import { clientApi, clientKeys, type MyBookingsScope } from './api';
 import { capitalize } from './text';
 
@@ -74,7 +75,7 @@ export function MyBookingsPage() {
         {auth.user && (
           <Text size="sm" c="dimmed">
             {auth.user.name ? `${auth.user.name}, ` : ''}
-            {auth.user.phone} · во всех студиях
+            {formatPhone(auth.user.phone)} · во всех студиях
           </Text>
         )}
       </div>
@@ -222,7 +223,11 @@ function CancelHint({ booking, now }: { booking: MyBookingDto; now: number }) {
     <Text size="xs" c="orange.8">
       Срок онлайн-отмены истёк
       {booking.cancel_deadline ? ` (${formatDateTime(booking.cancel_deadline, tz)})` : ''}. Для отмены
-      свяжитесь со студией.
+      обратитесь в студию:{' '}
+      <Anchor component={Link} to={`/b/${booking.business.slug}`} size="xs" inherit>
+        адрес на странице студии
+      </Anchor>
+      .
     </Text>
   );
 }

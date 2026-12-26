@@ -56,6 +56,21 @@ export function openRangesFor(hall: Pick<HallDto, 'working_hours'>, date: string
   );
 }
 
+/**
+ * Open intervals of `date` continued past midnight: when the day's hours run until 24:00 and the next day opens at
+ * 00:00, the next day's first interval is appended at +1440 (one night, e.g. Tue 18–24 + Wed 00–03 → 1080..1620),
+ * so a booking can start late in the evening and end after midnight, as the server allows.
+ */
+export function openRangesAcrossMidnight(hall: Pick<HallDto, 'working_hours'>, date: string): MinuteRange[] {
+  const today = openRangesFor(hall, date);
+  if (!today.some((r) => r.end >= 1440)) return today;
+  const nextDate = dayjs(date, 'YYYY-MM-DD').add(1, 'day').format('YYYY-MM-DD');
+  const night = openRangesFor(hall, nextDate)
+    .filter((r) => r.start === 0)
+    .map((r) => ({ start: 1440, end: 1440 + r.end }));
+  return mergeRanges([...today, ...night]);
+}
+
 /** Row granularity: the smallest hall slot step, clamped to 15..60 to keep the grid readable. */
 export function gridStep(halls: readonly Pick<HallDto, 'slot_step_min'>[]): number {
   if (halls.length === 0) return 30;

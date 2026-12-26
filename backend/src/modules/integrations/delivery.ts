@@ -25,7 +25,19 @@ import { webhookUrlPolicy, type Config } from '../../config';
 import type { Db } from '../../db/index';
 import type { EventSourceDb } from '../../db/types';
 import { withTx } from '../../lib/tx';
-import { resolveHostDns, webhookDestinationProblem, type ResolveHost } from '../../lib/url-guard';
+import {
+  isAllowlisted,
+  resolveHostDns,
+  webhookDestinationProblem,
+  webhookUrlProblem,
+  type ResolveHost,
+} from '../../lib/url-guard';
+import {
+  BlockedDestinationError,
+  postWebhook,
+  TransportTimeoutError,
+  withDeadline,
+} from '../../lib/webhook-transport';
 import { buildWebhookPayload } from './payload';
 
 /** Longest backoff between automatic attempts. */
@@ -50,12 +62,23 @@ export interface DeliveryDeps {
   db: Db;
   config: Config;
   logger: Logger;
-  fetch: typeof fetch;
+  /**
+   * Test seam: when given, requests go through it after a resolve-time SSRF check. Production leaves it unset and
+   * uses the connection-pinned transport (lib/webhook-transport.ts), which is DNS-rebinding safe.
+   */
+  fetch?: typeof fetch;
   now: () => Date;
   random?: () => number;
   /** DNS resolution for the send-time SSRF check (injectable for tests). */
   resolveHost?: ResolveHost;
 }
+
+/**
+ * next_attempt_at of deliveries whose endpoint is paused: far in the future, so the due-index scan of every claim
+ * never walks a paused backlog (the claim's is_active join stays as a safety net). Toggling is_active parks /
+ * un-parks them (trigger in migration 003, which uses the same literal).
+ */
+export const PAUSED_UNTIL = new Date('9999-01-01T00:00:00.000Z');
 
 /** Fans out a batch of undispatched outbox events. Returns the number of events dispatched. */
 export async function dispatchOutbox(db: Db, now: Date, limit = 100): Promise<number> {
@@ -72,10 +95,11 @@ export async function dispatchOutbox(db: Db, now: Date, limit = 100): Promise<nu
     if (events.length === 0) return 0;
 
     const businessIds = [...new Set(events.map((e) => e.business_id))];
-    // Paused endpoints get their deliveries too: they are only claimed once the endpoint is active again.
+    // Paused endpoints get their deliveries too, parked at PAUSED_UNTIL (out of the due scan); re-enabling the
+    // endpoint makes them due again (trigger).
     const endpoints = await trx
       .selectFrom('integration_endpoints')
-      .select(['id', 'business_id', 'event_types'])
+      .select(['id', 'business_id', 'event_types', 'is_active'])
       .where('business_id', 'in', businessIds)
       .execute();
 
@@ -89,7 +113,7 @@ export async function dispatchOutbox(db: Db, now: Date, limit = 100): Promise<nu
           event_seq: ev.seq,
           aggregate_id: ev.aggregate_id,
           event_type: ev.type,
-          next_attempt_at: now,
+          next_attempt_at: ep.is_active ? now : PAUSED_UNTIL,
         })),
     );
     if (rows.length > 0) {
@@ -131,8 +155,11 @@ export interface ClaimedDelivery {
   };
 }
 
+/** Default cap of concurrent attempts per endpoint (see claimDueDeliveries). */
+export const DEFAULT_PER_ENDPOINT_IN_FLIGHT = 4;
+
 /** Error recorded when a lease expired without an outcome (the worker died or hung mid-attempt). */
-export const LOST_LEASE_ERROR = 'worker lost lease (no outcome recorded)';
+export const LOST_LEASE_ERROR = 'Попытка прервана: обработчик не сообщил результат (истёк срок аренды)';
 
 /**
  * Locks + leases up to `limit` due deliveries, respecting per-booking ordering. Each claim counts as an attempt.
@@ -144,43 +171,88 @@ export async function claimDueDeliveries(
   limit: number,
   leaseMs: number,
   maxAttempts = Number.POSITIVE_INFINITY,
+  /** Attempts in flight per endpoint at most (fairness between tenants). */
+  perEndpoint = DEFAULT_PER_ENDPOINT_IN_FLIGHT,
 ): Promise<ClaimedDelivery[]> {
   return withTx(db, async (trx) => {
+    // Candidates (no locks): due deliveries of active endpoints whose predecessors for the booking are done, at most
+    // `perEndpoint` per endpoint INCLUDING attempts already in flight — one slow or failing tenant endpoint can never
+    // fill a batch, so every other tenant's deliveries are claimed in the same pass.
+    const candidates = await trx
+      .with('due', (qb) =>
+        qb
+          .selectFrom('webhook_deliveries as d')
+          .innerJoin('integration_endpoints as e', 'e.id', 'd.endpoint_id')
+          .select([
+            'd.id',
+            'd.endpoint_id',
+            'd.next_attempt_at',
+            'd.event_seq',
+            sql<number>`row_number() over (partition by d.endpoint_id order by d.next_attempt_at, d.event_seq)`.as(
+              'rn',
+            ),
+          ])
+          .where('e.is_active', '=', true)
+          .where('d.status', 'in', ['pending', 'failed'])
+          .where('d.next_attempt_at', '<=', now)
+          .where((eb) => eb.or([eb('d.locked_until', 'is', null), eb('d.locked_until', '<=', now)]))
+          .where(({ not, exists, selectFrom }) =>
+            not(
+              exists(
+                selectFrom('webhook_deliveries as p')
+                  .select(sql<number>`1`.as('one'))
+                  .whereRef('p.endpoint_id', '=', 'd.endpoint_id')
+                  .whereRef('p.aggregate_id', '=', 'd.aggregate_id')
+                  .whereRef('p.event_seq', '<', 'd.event_seq')
+                  .where('p.status', 'in', ['pending', 'failed']),
+              ),
+            ),
+          )
+          .where(({ not, exists, selectFrom }) =>
+            not(
+              exists(
+                selectFrom('outbox_events as o')
+                  .select(sql<number>`1`.as('one'))
+                  .whereRef('o.aggregate_id', '=', 'd.aggregate_id')
+                  .whereRef('o.seq', '<', 'd.event_seq')
+                  .where('o.dispatched_at', 'is', null),
+              ),
+            ),
+          ),
+      )
+      .with('busy', (qb) =>
+        qb
+          .selectFrom('webhook_deliveries')
+          .select(['endpoint_id', sql<number>`count(*)::int`.as('n')])
+          .where('status', 'in', ['pending', 'failed'])
+          .where('locked_until', '>', now)
+          .groupBy('endpoint_id'),
+      )
+      .selectFrom('due')
+      .leftJoin('busy', 'busy.endpoint_id', 'due.endpoint_id')
+      .select('due.id')
+      .where(sql<boolean>`due.rn + coalesce(busy.n, 0) <= ${perEndpoint}`)
+      .orderBy('due.next_attempt_at')
+      .orderBy('due.event_seq')
+      .limit(limit)
+      .execute();
+    if (candidates.length === 0) return [];
+
+    // Lock what is still claimable (a concurrent worker may have taken some meanwhile).
     const due = await trx
       .selectFrom('webhook_deliveries as d')
-      .innerJoin('integration_endpoints as e', 'e.id', 'd.endpoint_id')
       .select(['d.id', 'd.attempts', 'd.claim_id'])
-      .where('e.is_active', '=', true)
+      .where(
+        'd.id',
+        'in',
+        candidates.map((c) => c.id),
+      )
       .where('d.status', 'in', ['pending', 'failed'])
       .where('d.next_attempt_at', '<=', now)
       .where((eb) => eb.or([eb('d.locked_until', 'is', null), eb('d.locked_until', '<=', now)]))
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('webhook_deliveries as p')
-              .select(sql<number>`1`.as('one'))
-              .whereRef('p.endpoint_id', '=', 'd.endpoint_id')
-              .whereRef('p.aggregate_id', '=', 'd.aggregate_id')
-              .whereRef('p.event_seq', '<', 'd.event_seq')
-              .where('p.status', 'in', ['pending', 'failed']),
-          ),
-        ),
-      )
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('outbox_events as o')
-              .select(sql<number>`1`.as('one'))
-              .whereRef('o.aggregate_id', '=', 'd.aggregate_id')
-              .whereRef('o.seq', '<', 'd.event_seq')
-              .where('o.dispatched_at', 'is', null),
-          ),
-        ),
-      )
       .orderBy('d.next_attempt_at')
       .orderBy('d.event_seq')
-      .limit(limit)
-      .forUpdate('d')
+      .forUpdate()
       .skipLocked()
       .execute();
     if (due.length === 0) return [];
@@ -261,6 +333,8 @@ export async function claimDueDeliveries(
   });
 }
 
+const NETWORK_ERROR = 'Ошибка сети: соединение не установлено или прервано';
+
 /** 'lost' = the lease was lost meanwhile (another claim / manual retry); the outcome was not recorded. */
 export type AttemptOutcome = 'delivered' | 'failed' | 'dead' | 'lost';
 
@@ -296,35 +370,61 @@ export async function attemptDelivery(deps: DeliveryDeps, d: ClaimedDelivery): P
   });
 
   let statusCode: number | null = null;
-  // Short error class only: response bodies and resolver details never reach the tenant-visible log.
-  let error: string | null = await webhookDestinationProblem(
-    d.url,
-    webhookUrlPolicy(config),
-    deps.resolveHost ?? resolveHostDns,
-  ).then((p) => (p ? `blocked: ${p}` : null));
-  if (error === null) {
-    try {
-      const res = await deps.fetch(d.url, {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'User-Agent': 'hall-booking-webhooks/1.0',
-          ...(d.replay && { 'X-Webhook-Replay': '1' }),
-        },
-        body: rawBody,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(config.WEBHOOK_TIMEOUT_MS),
-      });
-      statusCode = res.status;
-      await drain(res, 2048);
-      if (res.status < 200 || res.status >= 300) error = `HTTP ${res.status}`;
-    } catch (err) {
-      const e = err as Error;
-      error =
-        e.name === 'TimeoutError' || e.name === 'AbortError'
-          ? `timeout after ${config.WEBHOOK_TIMEOUT_MS} ms`
-          : 'network error';
+  // Short, human (Russian) error class only: response bodies and resolver details never reach the tenant-visible log.
+  let error: string | null = null;
+  const timeoutError = `Нет ответа за ${config.WEBHOOK_TIMEOUT_MS} мс`;
+  const requestHeaders = {
+    ...headers,
+    'User-Agent': 'hall-booking-webhooks/1.0',
+    ...(d.replay && { 'X-Webhook-Replay': '1' }),
+  };
+  const policy = webhookUrlPolicy(config);
+  if (deps.fetch) {
+    // Test seam: resolve-time check, then the injected fetch.
+    error = await withDeadline(
+      webhookDestinationProblem(d.url, policy, deps.resolveHost ?? resolveHostDns),
+      config.WEBHOOK_TIMEOUT_MS,
+    ).catch(() => timeoutError);
+    if (error === null) {
+      try {
+        const res = await deps.fetch(d.url, {
+          method: 'POST',
+          headers: requestHeaders,
+          body: rawBody,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(config.WEBHOOK_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        await drain(res, 2048);
+      } catch (err) {
+        const e = err as Error;
+        error = e.name === 'TimeoutError' || e.name === 'AbortError' ? timeoutError : NETWORK_ERROR;
+      }
     }
+  } else {
+    // Production: syntactic check here; the DNS check is pinned to the connection itself (no second resolution).
+    error = webhookUrlProblem(d.url, policy);
+    if (error === null) {
+      try {
+        statusCode = await postWebhook(d.url, {
+          headers: requestHeaders,
+          body: rawBody,
+          timeoutMs: config.WEBHOOK_TIMEOUT_MS,
+          resolve: deps.resolveHost,
+          allowInternal: isAllowlisted(new URL(d.url), policy.allowedPrefixes),
+        });
+      } catch (err) {
+        error =
+          err instanceof BlockedDestinationError
+            ? err.reason
+            : err instanceof TransportTimeoutError
+              ? timeoutError
+              : NETWORK_ERROR;
+      }
+    }
+  }
+  if (error === null && statusCode !== null && (statusCode < 200 || statusCode >= 300)) {
+    error = `HTTP ${statusCode}`;
   }
 
   const finishedAt = deps.now();
@@ -387,6 +487,8 @@ export async function purgeExpiredIdempotencyKeys(db: Db, now: Date): Promise<nu
 }
 
 export interface RetentionResult {
+  /** Deliveries of long-paused endpoints marked dead. */
+  pausedExpired: number;
   deliveries: number;
   outboxEvents: number;
   inboundEvents: number;
@@ -405,6 +507,21 @@ export async function purgeOldRecords(db: Db, now: Date, days: number): Promise<
   const cutoff = new Date(now.getTime() - days * 86_400_000);
   const dayAgo = new Date(now.getTime() - 86_400_000);
   const n = (r: { numDeletedRows: bigint }) => Number(r.numDeletedRows);
+  // A backlog parked for an endpoint paused longer than the retention period is given up (visible as dead).
+  const pausedExpired = n(
+    await db
+      .updateTable('webhook_deliveries')
+      .set({
+        status: 'dead',
+        next_attempt_at: now,
+        last_error: `Интеграция приостановлена дольше ${days} дн. — доставка прекращена`,
+      })
+      .where('status', 'in', ['pending', 'failed'])
+      .where('next_attempt_at', '>=', PAUSED_UNTIL)
+      .where('created_at', '<', cutoff)
+      .executeTakeFirst()
+      .then((r) => ({ numDeletedRows: r.numUpdatedRows })),
+  );
   const deliveries = n(
     await db
       .deleteFrom('webhook_deliveries')
@@ -444,5 +561,14 @@ export async function purgeOldRecords(db: Db, now: Date, days: number): Promise<
       .executeTakeFirst(),
   );
   const rateLimits = n(await db.deleteFrom('rate_limits').where('reset_at', '<', now).executeTakeFirst());
-  return { deliveries, outboxEvents, inboundEvents, otpChallenges, otpFailures, sessions, rateLimits };
+  return {
+    pausedExpired,
+    deliveries,
+    outboxEvents,
+    inboundEvents,
+    otpChallenges,
+    otpFailures,
+    sessions,
+    rateLimits,
+  };
 }

@@ -30,6 +30,7 @@ import { getBusiness } from '../../lib/business-guard';
 import { requireUser } from '../../lib/auth';
 import { sha256Hex } from '../../lib/crypto';
 import { errors } from '../../lib/errors';
+import { assertOwnedId } from '../../lib/owned';
 import { expectedVersion, withEtag } from '../../lib/http';
 import { withTx } from '../../lib/tx';
 import { loadBusinessBySlug } from '../businesses/lookup';
@@ -85,11 +86,13 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
       if (to <= from) throw errors.validation('Параметр to должен быть позже from');
       if (to.getTime() - from.getTime() > MAX_LIST_RANGE_MS)
         throw errors.validation('Слишком большой период (максимум 93 дня)');
+      await assertOwnedId(app.db, 'halls', business.id, req.query.hall_id);
       const rows = await listBookings(app.db, business.id, {
         from,
         to,
         hallId: req.query.hall_id,
         includeCancelled: Boolean(req.query.include_cancelled),
+        refundDue: Boolean(req.query.refund_due),
       });
       return { items: rows.map(toBookingDto) };
     },
@@ -377,8 +380,10 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
     },
     async (req, reply) => {
       const user = requireUser(req);
-      const business = await loadBusinessBySlug(app.db, req.params.slug);
       const b = req.body;
+      // PROMO_INVALID reveals whether a code exists: same per-address budget as promo quotes (sessions are cheap).
+      if (b.promo_code) await app.limiters.promo.consume(req);
+      const business = await loadBusinessBySlug(app.db, req.params.slug);
       const clientName = user.name ?? b.client_name;
       if (!clientName)
         throw errors.validation('Укажите имя', [{ path: '/client_name', message: 'Укажите имя' }]);

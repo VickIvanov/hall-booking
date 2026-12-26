@@ -2,6 +2,11 @@ import type { BookingDto, BookingSnapshot } from '@hb/shared';
 import type { Booking } from '../../db/types';
 import { toIso } from '../../lib/mappers';
 
+/** Cancelled but still paid: the collected money has to be returned. */
+export function isRefundDue(row: Pick<Booking, 'status' | 'payment_status'>): boolean {
+  return row.status === 'cancelled' && row.payment_status === 'paid';
+}
+
 export function toBookingDto(row: Booking): BookingDto {
   return {
     id: row.id,
@@ -25,6 +30,7 @@ export function toBookingDto(row: Booking): BookingDto {
     cancelled_at: toIso(row.cancelled_at),
     cancel_reason: row.cancel_reason,
     cancelled_by: row.cancelled_by,
+    refund_due: isRefundDue(row),
     created_at: toIso(row.created_at),
     updated_at: toIso(row.updated_at),
   };

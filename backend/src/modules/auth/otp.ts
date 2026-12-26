@@ -1,3 +1,4 @@
+import { sql } from 'kysely';
 import type { Db } from '../../db/index';
 import type { User } from '../../db/types';
 import { sha256Hex } from '../../lib/crypto';
@@ -21,6 +22,9 @@ export const OTP_MAX_REQUESTS_PER_PHONE = 30;
 /** Wrong codes one client (phone + IP) may send per window — locks the guessing address, not the phone. */
 export const OTP_MAX_FAILURES = 10;
 
+/** Window of the per-address sign-up cap. */
+export const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
+
 /** Hash binds the code to the phone, so a stored hash is useless for any other number. */
 export function otpHash(phone: string, code: string): string {
   return sha256Hex(`${phone}:${code}`);
@@ -38,8 +42,25 @@ function tooMany(what: string, oldest: Date, now: Date): AppError {
  * Starts a challenge for the phone. The prototype has no SMS provider: the code is the fixed test code.
  * Throws 429 (with retry_after_sec) when this client or this phone requested too many unused codes recently.
  */
-export async function requestOtp(db: Db, phone: string, code: string, now: Date, ip: string): Promise<void> {
+export async function requestOtp(
+  db: Db,
+  phone: string,
+  code: string,
+  now: Date,
+  ip: string,
+  maxPerIp = Number.POSITIVE_INFINITY,
+): Promise<void> {
   const since = new Date(now.getTime() - OTP_REQUEST_WINDOW_MS);
+  // Across all phones: one address cannot run challenges (and sign-ups) for an unbounded number of numbers.
+  const fromIp = await db
+    .selectFrom('otp_challenges')
+    .select((eb) => [eb.fn.countAll<number>().as('n'), eb.fn.min('created_at').as('oldest')])
+    .where('requested_ip', '=', ip)
+    .where('created_at', '>', since)
+    .executeTakeFirstOrThrow();
+  if (fromIp.n >= maxPerIp && fromIp.oldest) {
+    throw tooMany('Слишком много запросов кода с этого адреса', fromIp.oldest, now);
+  }
   const recent = await db
     .selectFrom('otp_challenges')
     .select((eb) => [
@@ -84,9 +105,19 @@ export interface VerifyResult {
  */
 export async function verifyOtp(
   db: Db,
-  input: { phone: string; code: string; name?: string; now: Date; sessionTtlDays: number; ip: string },
+  input: {
+    phone: string;
+    code: string;
+    name?: string;
+    now: Date;
+    sessionTtlDays: number;
+    ip: string;
+    /** New accounts this address may create per hour (default: unlimited). */
+    maxSignupsPerHour?: number;
+  },
 ): Promise<VerifyResult> {
   const { phone, code, name, now, ip } = input;
+  const maxSignups = input.maxSignupsPerHour ?? Number.POSITIVE_INFINITY;
   const since = new Date(now.getTime() - OTP_REQUEST_WINDOW_MS);
   // Wrong-code attempts must be committed, so the failure is decided inside the tx but thrown after it.
   const outcome = await db.transaction().execute(async (trx) => {
@@ -130,6 +161,31 @@ export async function verifyOtp(
       return { error: new AppError(401, 'OTP_INVALID', 'Неверный код') };
     }
 
+    const existing = await trx.selectFrom('users').select('id').where('phone', '=', phone).executeTakeFirst();
+    if (!existing && Number.isFinite(maxSignups)) {
+      // Serialize sign-ups of one address so parallel verifies are counted correctly.
+      await sql`select pg_advisory_xact_lock(hashtextextended(${`signup|${ip}`}, 0))`.execute(trx);
+      const signups = await trx
+        .selectFrom('users')
+        .select((eb) => [eb.fn.countAll<number>().as('n'), eb.fn.min('created_at').as('oldest')])
+        .where('signup_ip', '=', ip)
+        .where('created_at', '>', new Date(now.getTime() - SIGNUP_WINDOW_MS))
+        .executeTakeFirstOrThrow();
+      if (signups.n >= maxSignups && signups.oldest) {
+        const sec = Math.max(
+          1,
+          Math.ceil((signups.oldest.getTime() + SIGNUP_WINDOW_MS - now.getTime()) / 1000),
+        );
+        // The challenge stays unconsumed: the code still works once the window frees up.
+        return {
+          error: errors.rateLimited(
+            `Слишком много новых аккаунтов с этого адреса. Повторите через ${Math.ceil(sec / 60)} мин`,
+            sec,
+          ),
+        };
+      }
+    }
+
     await trx
       .updateTable('otp_challenges')
       .set({ consumed_at: now })
@@ -138,7 +194,7 @@ export async function verifyOtp(
 
     const inserted = await trx
       .insertInto('users')
-      .values({ phone, name: name ?? null })
+      .values({ phone, name: name ?? null, signup_ip: ip, created_at: now })
       .onConflict((oc) => oc.column('phone').doNothing())
       .returningAll()
       .executeTakeFirst();

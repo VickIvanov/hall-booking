@@ -35,6 +35,17 @@ export function pgRateLimitStore(db: Db): FastifyRateLimitStoreCtor {
         .catch((err: Error) => cb(err));
     }
 
+    /** Non-mutating peek (used with `{ increment: false }`). */
+    read(key: string, cb: Callback): void {
+      const k = `${this.prefix}${key}`;
+      sql<{ count: number; ttl: number }>`
+        select count, greatest(0, extract(epoch from (reset_at - now())) * 1000)::int as ttl
+        from rate_limits where key = ${k} and reset_at > now()`
+        .execute(db)
+        .then(({ rows }) => cb(null, { current: rows[0]?.count ?? 0, ttl: rows[0]?.ttl ?? 0 }))
+        .catch((err: Error) => cb(err));
+    }
+
     child(routeOptions: object): FastifyRateLimitStore {
       const params = routeOptions as RouteParams;
       const method = [params.routeInfo?.method ?? ''].flat().join(',');

@@ -5,6 +5,7 @@
  */
 import type {
   BookingSnapshot,
+  PricingPromo,
   BookingStatus,
   EventSource,
   PaymentStatus,
@@ -64,11 +65,7 @@ export async function createBooking(trx: Trx, input: CreateBookingInput): Promis
   if (promo) await redeemPromo(trx, promo);
 
   const clientUserId =
-    input.clientUserId !== undefined
-      ? input.clientUserId
-      : ((
-          await trx.selectFrom('users').select('id').where('phone', '=', input.clientPhone).executeTakeFirst()
-        )?.id ?? null);
+    input.clientUserId !== undefined ? input.clientUserId : await userIdByPhone(trx, input.clientPhone);
 
   const row = await trx
     .insertInto('bookings')
@@ -95,6 +92,12 @@ export async function createBooking(trx: Trx, input: CreateBookingInput): Promis
     .executeTakeFirstOrThrow();
   await emitEvent(trx, business.id, 'booking.created', { booking: toBookingSnapshot(row) }, input.source);
   return row;
+}
+
+/** Registered user with this phone (owner of bookings made for it), or null. */
+async function userIdByPhone(trx: Trx, phone: string): Promise<string | null> {
+  const row = await trx.selectFrom('users').select('id').where('phone', '=', phone).executeTakeFirst();
+  return row?.id ?? null;
 }
 
 /**
@@ -302,22 +305,7 @@ export async function updateBookingDetailed(
       current: { start: before.starts_at, end: before.ends_at },
     });
     const pricing = await loadPricingData(trx, business.id);
-    const promo = before.promo_code_id
-      ? await trx
-          .selectFrom('promo_codes')
-          .selectAll()
-          .where('id', '=', before.promo_code_id)
-          .where('business_id', '=', business.id)
-          .executeTakeFirst()
-      : undefined;
-    const breakdown = priceFor(
-      business.timezone,
-      hall,
-      start,
-      end,
-      pricing,
-      promo ? toPricingPromo(promo) : null,
-    );
+    const breakdown = priceFor(business.timezone, hall, start, end, pricing, redeemedPromoTerms(before));
     Object.assign(set, {
       hall_id: hall.id,
       starts_at: start,
@@ -327,7 +315,12 @@ export async function updateBookingDetailed(
     });
   }
   if (patch.client_name !== undefined) set.client_name = patch.client_name;
-  if (patch.client_phone !== undefined) set.client_phone = patch.client_phone;
+  if (patch.client_phone !== undefined && patch.client_phone !== before.client_phone) {
+    // The booking belongs to whoever has the phone now: re-link it (or unlink → the phone-based ownership rule
+    // applies once that person registers), so the previous client can no longer see or cancel it.
+    set.client_phone = patch.client_phone;
+    set.client_user_id = await userIdByPhone(trx, patch.client_phone);
+  }
   if (patch.comment !== undefined) set.comment = patch.comment;
   if (patch.status !== undefined) set.status = patch.status;
   if (patch.payment_status !== undefined) set.payment_status = patch.payment_status;
@@ -336,6 +329,22 @@ export async function updateBookingDetailed(
     Object.assign(set, cancellation(patch.cancel, now));
   }
   return { before, after: await applyChange(trx, before, set, input.source) };
+}
+
+/**
+ * Terms of the promo the booking redeemed, frozen at booking time in its price breakdown: a move re-prices the time
+ * with today's tariffs but keeps the discount the client was granted, even if the promo was edited or deleted since.
+ */
+export function redeemedPromoTerms(booking: Pick<Booking, 'price_breakdown'>): PricingPromo | null {
+  const p = booking.price_breakdown.promo;
+  if (!p) return null;
+  return {
+    id: p.id,
+    code: p.code,
+    percent: p.percent,
+    // A fixed-amount promo keeps its granted amount (capped by the new price inside the engine).
+    amount: p.percent == null ? p.amount : null,
+  };
 }
 
 function cancellation(intent: CancelIntent, now: Date): BookingUpdate {

@@ -58,7 +58,14 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
       config: { rateLimit: otpRateLimit },
     },
     async (req) => {
-      await requestOtp(app.db, req.body.phone, app.config.OTP_TEST_CODE, app.clock.now(), req.ip);
+      await requestOtp(
+        app.db,
+        req.body.phone,
+        app.config.OTP_TEST_CODE,
+        app.clock.now(),
+        req.ip,
+        app.config.OTP_REQUESTS_PER_IP,
+      );
       // No SMS gateway in the prototype: the UI shows the fixed code as a hint.
       return { ok: true as const, dev_code_hint: app.config.OTP_TEST_CODE };
     },
@@ -78,6 +85,7 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
         now: app.clock.now(),
         sessionTtlDays: app.config.SESSION_TTL_DAYS,
         ip: req.ip,
+        maxSignupsPerHour: app.config.SIGNUPS_PER_IP_PER_HOUR,
       });
       return {
         token: res.token,

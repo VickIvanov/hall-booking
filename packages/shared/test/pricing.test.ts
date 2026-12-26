@@ -8,6 +8,7 @@ import {
   MAX_PRICED_MINUTES,
   rateAt,
   roundHalfUp,
+  splitOvernightRules,
   type PriceInput,
   type PricingDurationDiscount,
   type PricingRule,
@@ -729,5 +730,36 @@ describe('calculatePrice — properties', () => {
       expect(withPromo.total).toBe(r.total - withPromo.promo!.amount);
       expect(withPromo.total).toBeGreaterThanOrEqual(0);
     }
+  });
+});
+
+describe('night tariffs across midnight (time_to < time_from)', () => {
+  it('splitOvernightRules: evening part on the weekdays, morning part on the following ones (7 → 1)', () => {
+    const r = rule({ weekdays: [5, 7], time_from: '22:00', time_to: '02:00', price_per_hour: 50_000 });
+    expect(splitOvernightRules([r])).toEqual([
+      { ...r, time_to: '24:00' },
+      { ...r, weekdays: [6, 1], time_from: '00:00' },
+    ]);
+    const toMidnight = rule({ time_from: '22:00', time_to: '00:00', price_per_hour: 1 });
+    expect(splitOvernightRules([toMidnight])).toEqual([{ ...toMidnight, time_to: '24:00' }]);
+    const plain = rule({ time_from: '10:00', time_to: '24:00', price_per_hour: 1 });
+    expect(splitOvernightRules([plain])).toEqual([plain]);
+  });
+
+  it('prices both sides of midnight and keeps lines split at midnight; rateAt agrees', () => {
+    const night = rule({ weekdays: [5], time_from: '22:00', time_to: '02:00', price_per_hour: 50_000 });
+    // 2030-01-11 is a Friday.
+    const p = price({ from: '2030-01-11T21:00', to: '2030-01-12T03:00', rules: [night] });
+    expect(p.lines.map((l) => [l.minutes, l.price_per_hour, l.rule_id])).toEqual([
+      [60, 100_000, null],
+      [120, 50_000, night.id],
+      [120, 50_000, night.id],
+      [60, 100_000, null],
+    ]);
+    const rate = (local: string) =>
+      rateAt({ timezone: MSK, hall: HALL, rules: [night], at: at(local) }).price_per_hour;
+    expect(rate('2030-01-12T01:30')).toBe(50_000); // Saturday morning, started Friday
+    expect(rate('2030-01-12T22:30')).toBe(100_000); // Saturday evening: not a listed weekday
+    expect(rate('2030-01-11T01:30')).toBe(100_000); // Friday morning: belongs to Thursday's night
   });
 });

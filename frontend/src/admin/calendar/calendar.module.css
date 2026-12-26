@@ -139,6 +139,28 @@
   opacity: 0.8;
 }
 
+.cancelledStrip {
+  position: absolute;
+  z-index: 1;
+  padding: 0;
+  border: 1px dashed var(--mantine-color-gray-5);
+  border-radius: 4px;
+  cursor: pointer;
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--mantine-color-gray-3),
+    var(--mantine-color-gray-3) 3px,
+    var(--mantine-color-gray-1) 3px,
+    var(--mantine-color-gray-1) 6px
+  );
+}
+
+.cancelledStrip:hover,
+.cancelledStrip:focus-visible {
+  border-color: var(--mantine-color-gray-7);
+  z-index: 3;
+}
+
 .nowLine {
   position: absolute;
   left: 0;

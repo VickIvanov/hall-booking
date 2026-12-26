@@ -27,9 +27,11 @@ import type { Db } from '../../db/index';
 import { getBusiness, ownerOnly } from '../../lib/business-guard';
 import { newApiKey, newWebhookSecret, sha256Hex } from '../../lib/crypto';
 import { errors } from '../../lib/errors';
+import { assertOwnedId } from '../../lib/owned';
 import { webhookUrlProblem } from '../../lib/url-guard';
 import { requireUser } from '../../lib/auth';
 import { toApiKeyDto, toDeliveryDto, toEndpointDto, toInboundEventDto } from './dto';
+import { PAUSED_UNTIL } from './delivery';
 import { buildWebhookPayload } from './payload';
 
 const tags = ['integrations'];
@@ -159,6 +161,7 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       if (Object.keys(set).length === 0) {
         return toEndpointDto(await loadEndpoint(app.db, business.id, req.params.id), app.config);
       }
+      // Pausing / resuming parks / un-parks the endpoint's waiting deliveries (DB trigger, migration 003).
       const row = await app.db
         .updateTable('integration_endpoints')
         .set(set)
@@ -244,7 +247,10 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
     },
     async (req) => {
       const q = req.query;
-      let query = deliveriesQuery(app.db, getBusiness(req).id);
+      const bid = getBusiness(req).id;
+      await assertOwnedId(app.db, 'integration_endpoints', bid, q.endpoint_id);
+      await assertOwnedId(app.db, 'bookings', bid, q.booking_id);
+      let query = deliveriesQuery(app.db, bid);
       if (q.endpoint_id) query = query.where('d.endpoint_id', '=', q.endpoint_id);
       if (q.status) query = query.where('d.status', '=', q.status);
       if (q.booking_id) query = query.where('d.aggregate_id', '=', q.booking_id);
@@ -308,12 +314,25 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
         throw errors.conflict('INVALID_TRANSITION', 'Доставка уже выполнена', { status: current.status });
       }
       const now = app.clock.now();
+      const endpoint = await app.db
+        .selectFrom('integration_endpoints')
+        .select('is_active')
+        .where('id', '=', current.endpoint_id)
+        .where('business_id', '=', business.id)
+        .executeTakeFirstOrThrow();
       // A fresh retry budget; marked as a replay (X-Webhook-Replay: 1): it may reach the consumer after newer events
       // of the same booking, which consumers resolve by booking.version. Never while an attempt is in flight — a
       // second concurrent send would race the first one's outcome.
       const res = await app.db
         .updateTable('webhook_deliveries')
-        .set({ status: 'pending', next_attempt_at: now, attempts: 0, last_error: null, replay: true })
+        .set({
+          status: 'pending',
+          // Paused endpoint: parked until it is resumed (then sent right away).
+          next_attempt_at: endpoint.is_active ? now : PAUSED_UNTIL,
+          attempts: 0,
+          last_error: null,
+          replay: true,
+        })
         .where('id', '=', current.id)
         .where('business_id', '=', business.id)
         .where('status', '!=', 'delivered')
@@ -343,6 +362,7 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       },
     },
     async (req) => {
+      await assertOwnedId(app.db, 'integration_endpoints', getBusiness(req).id, req.query.endpoint_id);
       let query = app.db
         .selectFrom('inbound_events')
         .select([

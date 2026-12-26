@@ -43,6 +43,13 @@ const EnvSchema = z.object({
   RETENTION_DAYS: z.coerce.number().int().positive().default(30),
   /** Live future bookings one client may hold per business (self-service booking flood guard). */
   CLIENT_MAX_ACTIVE_BOOKINGS: z.coerce.number().int().positive().default(20),
+  /**
+   * New accounts one client address may create per hour (each account brings its own booking quota and session
+   * limits). Raise it for load tests / e2e runs where every user signs up from one address.
+   */
+  SIGNUPS_PER_IP_PER_HOUR: z.coerce.number().int().positive().default(20),
+  /** OTP codes one client address may request per 10 minutes across all phones. */
+  OTP_REQUESTS_PER_IP: z.coerce.number().int().positive().default(60),
 });
 
 export type Config = z.infer<typeof EnvSchema>;

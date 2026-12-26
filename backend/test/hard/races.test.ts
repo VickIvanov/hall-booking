@@ -4,6 +4,7 @@
  * exactly one outbox event.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { sql } from 'kysely';
 import { apiPaths } from '@hb/shared';
 import type { TestContext } from '../helpers';
 import { createUser } from '../helpers';
@@ -349,7 +350,6 @@ describe('mixed writers on one booking (admin move, external API, inbound webhoo
       const b = (
         await adminCreate(ctx, w, bookingPayload(h1!.id, date, '10:00', '11:00', { status: 'pending' }))
       ).json();
-      const started = Date.now();
       const results = await Promise.all([
         ctx.app.inject({
           method: 'PATCH',
@@ -384,15 +384,15 @@ describe('mixed writers on one booking (admin move, external API, inbound webhoo
           payload: { payment_status: 'paid' },
         }),
       ]);
-      const elapsed = Date.now() - started;
       const [move, ext, inb, pay] = results;
       expect(ext!.statusCode, `external: ${ext!.body}`).toBe(200);
       expect(inb!.statusCode, `inbound: ${inb!.body}`).toBe(200);
       expect(pay!.statusCode, `payment: ${pay!.body}`).toBe(200);
       expect([200, 409]).toContain(move!.statusCode);
       if (move!.statusCode === 409) expect(errCode(move!)).toBe('VERSION_CONFLICT');
-      // Postgres only resolves a lock cycle after deadlock_timeout (1s) — a fast round proves there was none.
-      expect(elapsed, 'a round took as long as a deadlock timeout').toBeLessThan(900);
+      // A lock cycle would abort one of these transactions with 40P01 (→ 409 CONFLICT): the exact codes above prove
+      // there was none, independent of how fast the runner is.
+      for (const r of results) expect(r.statusCode >= 500 || errCode(r) === 'CONFLICT', r.body).toBe(false);
 
       const final = await getBooking(w, b.id);
       expect(final).toMatchObject({ status: 'confirmed', payment_status: 'paid', comment: `ext ${round}` });
@@ -551,6 +551,19 @@ describe('series vs single bookings', () => {
   });
 });
 
+/** Resolves once some backend of this test database is waiting on a heavyweight / advisory lock. */
+async function waitForLockWaiter(timeoutMs = 10_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const { rows } = await sql<{ n: number }>`
+      select count(*)::int as n from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'`.execute(ctx.db);
+    if (rows[0]!.n > 0) return;
+    if (Date.now() > until) throw new Error('no backend started waiting for a lock');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe('regression: a booking moved to another hall while a version-less write waits for the lock', () => {
   it('payment-status / inbound status change / external PATCH wait and then apply (no spurious VERSION_CONFLICT)', async () => {
     const w = await createWorld(ctx, { halls: 2 });
@@ -607,7 +620,8 @@ describe('regression: a booking moved to another hall while a version-less write
       });
       await inside;
       const pending = write(b.id);
-      await new Promise((r) => setTimeout(r, 150)); // the writer has read hall 1 and now waits for its lock
+      // Deterministic ordering: proceed once the writer is actually blocked on a lock held by the mover.
+      await waitForLockWaiter();
       release();
       await mover;
       const r = await pending;

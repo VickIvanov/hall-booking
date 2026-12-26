@@ -159,8 +159,8 @@ export async function webhookDestinationProblem(
   try {
     addresses = await resolve(host);
   } catch {
-    return 'DNS: адрес не найден';
+    return 'Адрес не найден (DNS)';
   }
-  if (addresses.length === 0) return 'DNS: адрес не найден';
+  if (addresses.length === 0) return 'Адрес не найден (DNS)';
   return addresses.some(isBlockedAddress) ? 'Адрес указывает во внутреннюю сеть' : null;
 }

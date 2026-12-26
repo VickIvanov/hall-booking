@@ -513,7 +513,7 @@ describe('tenant sweep over every admin route', () => {
       expect(r.statusCode, `${c.name}: ${r.body}`).toBe(404);
       expectNoLeak(r, c.name);
     }
-    const empty = [
+    const foreignFilters = [
       `${apiPaths.bookings(bid)}?from=${encodeURIComponent(msk(day, '00:00'))}&to=${encodeURIComponent(msk('2030-01-10', '00:00'))}&hall_id=${bHall}`,
       `${apiPaths.deliveries(bid)}?endpoint_id=${ids.endpoint}`,
       `${apiPaths.deliveries(bid)}?booking_id=${ids.booking}`,
@@ -521,15 +521,21 @@ describe('tenant sweep over every admin route', () => {
       `${apiPaths.halls(bid)}?location_id=${ids.location}`,
       `${apiPaths.priceRules(bid)}?hall_id=${bHall}`,
     ];
-    for (const url of empty) {
+    // Contract (lib/owned.ts): a foreign id used as a list filter is 404 NOT_FOUND, exactly like in a path.
+    for (const url of foreignFilters) {
       const r = await ctx.app.inject({ method: 'GET', url, headers: h });
-      expect([200, 404], `${url}: ${r.body}`).toContain(r.statusCode);
-      if (r.statusCode === 200) {
-        const items = r.json().items as unknown[];
-        // price rules filtered by a foreign hall may only list A's general rules
-        expect(items.every((x) => (x as { business_id?: string }).business_id !== B.business.id)).toBe(true);
-      }
+      expect(r.statusCode, `${url}: ${r.body}`).toBe(404);
+      expect(r.json().error.code).toBe('NOT_FOUND');
       expectNoLeak(r, url);
+    }
+    // …and so is an id that exists nowhere.
+    const ghost = '00000000-0000-4000-8000-000000000000';
+    for (const url of [
+      `${apiPaths.deliveries(bid)}?endpoint_id=${ghost}`,
+      `${apiPaths.halls(bid)}?location_id=${ghost}`,
+      `${apiPaths.priceRules(bid)}?hall_id=${ghost}`,
+    ]) {
+      expect((await ctx.app.inject({ method: 'GET', url, headers: h })).statusCode, url).toBe(404);
     }
     expect(await snapshotB()).toEqual(before);
   });
@@ -549,7 +555,7 @@ describe('other channels', () => {
       method: 'PATCH',
       url: apiPaths.externalBooking(ids.booking!),
       headers: h,
-      payload: { status: 'cancelled' },
+      payload: { version: 1, status: 'cancelled' },
     });
     expect(patch.statusCode).toBe(404);
     const list = await ctx.app.inject({
@@ -557,8 +563,7 @@ describe('other channels', () => {
       url: `${apiPaths.externalBookings}?hall_id=${ids.hall}`,
       headers: h,
     });
-    expect(list.statusCode).toBe(200);
-    expect(list.json().items).toEqual([]);
+    expect(list.statusCode).toBe(404);
     const all = await ctx.app.inject({ method: 'GET', url: apiPaths.externalBookings, headers: h });
     for (const r of [get, patch, list, all]) expectNoLeak(r, 'external');
     const create = await ctx.app.inject({

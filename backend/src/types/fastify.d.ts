@@ -2,6 +2,7 @@ import type { preHandlerAsyncHookHandler } from 'fastify';
 import type { MemberRole } from '@hb/shared';
 import type { Config } from '../config';
 import type { Db } from '../db/index';
+import type { Limiters } from '../lib/limiters';
 import type { Business } from '../db/types';
 
 export interface AuthUser {
@@ -28,6 +29,8 @@ declare module 'fastify' {
      * Non-member or unknown bid → 404 NOT_FOUND (no existence leak). Sets request.business / request.memberRole.
      */
     requireBusiness: preHandlerAsyncHookHandler;
+    /** Counters shared across routes (promo tries, failed API-key auth) — see lib/limiters.ts. */
+    limiters: Limiters;
   }
   interface FastifyRequest {
     user: AuthUser | null;

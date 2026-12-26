@@ -16,6 +16,7 @@ import {
   Title,
   Tooltip,
 } from '@mantine/core';
+import { useMediaQuery } from '@mantine/hooks';
 import { IconPencil, IconPlus, IconTrash } from '@tabler/icons-react';
 import type { HallDto, PriceRuleDto } from '@hb/shared';
 import { formatRub, WEEKDAYS_SHORT } from '../../lib/format';
@@ -58,6 +59,32 @@ export function RulesTab({ bid, halls }: { bid: string; halls: readonly HallDto[
     [rules.data, hallFilter],
   );
   const previewHall = halls.find((h) => h.id === hallFilter) ?? halls[0];
+  // Phones: cards instead of a wide table, so price and the edit/delete actions are not scrolled off-screen.
+  const isPhone = useMediaQuery('(max-width: 47.99em)');
+  const ruleActions = (r: PriceRuleDto) => (
+    <Group gap={4} wrap="nowrap" justify="flex-end">
+      <Tooltip label="Изменить">
+        <ActionIcon
+          variant="subtle"
+          aria-label="Изменить тариф"
+          onClick={() => setEditing({ id: r.id, values: ruleToForm(r) })}
+        >
+          <IconPencil size={16} />
+        </ActionIcon>
+      </Tooltip>
+      <DeleteRule
+        onConfirm={() => m.remove.mutate(r.id, { onSuccess: () => notifySuccess('Тариф удалён') })}
+      />
+    </Group>
+  );
+  const ruleHall = (r: PriceRuleDto) =>
+    r.hall_id ? (
+      hallName(r.hall_id)
+    ) : (
+      <Badge variant="light" color="gray">
+        Все залы
+      </Badge>
+    );
 
   return (
     <Stack>
@@ -90,6 +117,36 @@ export function RulesTab({ bid, halls }: { bid: string; halls: readonly HallDto[
             title="Тарифов пока нет"
             description="Сейчас все залы считаются по базовой цене. Добавьте, например, вечерний или выходной тариф."
           />
+        ) : isPhone ? (
+          <Stack gap="xs">
+            {visible.map((r) => (
+              <Paper key={r.id} withBorder p="sm" data-testid="rule-card">
+                <Group justify="space-between" wrap="nowrap" align="flex-start" gap="xs">
+                  <Stack gap={2} style={{ minWidth: 0 }}>
+                    <Text fw={600}>
+                      {r.name || (
+                        <Text span c="dimmed">
+                          Без названия
+                        </Text>
+                      )}
+                    </Text>
+                    <Text size="sm" fw={600}>
+                      {formatRub(r.price_per_hour)} / час
+                    </Text>
+                  </Stack>
+                  {ruleActions(r)}
+                </Group>
+                <Group gap={6} mt={4} wrap="wrap">
+                  <Text size="sm" c="dimmed" component="div">
+                    {ruleHall(r)}
+                  </Text>
+                  <Text size="sm" c="dimmed">
+                    {formatWeekdays(r.weekdays)}, {r.time_from}–{r.time_to} · приоритет {r.priority}
+                  </Text>
+                </Group>
+              </Paper>
+            ))}
+          </Stack>
         ) : (
           <Table.ScrollContainer minWidth={720}>
             <Table striped highlightOnHover verticalSpacing="xs">
@@ -108,15 +165,7 @@ export function RulesTab({ bid, halls }: { bid: string; halls: readonly HallDto[
                 {visible.map((r) => (
                   <Table.Tr key={r.id}>
                     <Table.Td>{r.name || <Text c="dimmed">Без названия</Text>}</Table.Td>
-                    <Table.Td>
-                      {r.hall_id ? (
-                        hallName(r.hall_id)
-                      ) : (
-                        <Badge variant="light" color="gray">
-                          Все залы
-                        </Badge>
-                      )}
-                    </Table.Td>
+                    <Table.Td>{ruleHall(r)}</Table.Td>
                     <Table.Td>{formatWeekdays(r.weekdays)}</Table.Td>
                     <Table.Td>
                       {r.time_from}–{r.time_to}
@@ -125,24 +174,7 @@ export function RulesTab({ bid, halls }: { bid: string; halls: readonly HallDto[
                       {formatRub(r.price_per_hour)}
                     </Table.Td>
                     <Table.Td ta="right">{r.priority}</Table.Td>
-                    <Table.Td>
-                      <Group gap={4} wrap="nowrap" justify="flex-end">
-                        <Tooltip label="Изменить">
-                          <ActionIcon
-                            variant="subtle"
-                            aria-label="Изменить тариф"
-                            onClick={() => setEditing({ id: r.id, values: ruleToForm(r) })}
-                          >
-                            <IconPencil size={16} />
-                          </ActionIcon>
-                        </Tooltip>
-                        <DeleteRule
-                          onConfirm={() =>
-                            m.remove.mutate(r.id, { onSuccess: () => notifySuccess('Тариф удалён') })
-                          }
-                        />
-                      </Group>
-                    </Table.Td>
+                    <Table.Td>{ruleActions(r)}</Table.Td>
                   </Table.Tr>
                 ))}
               </Table.Tbody>

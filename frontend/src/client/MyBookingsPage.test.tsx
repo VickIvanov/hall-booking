@@ -68,7 +68,7 @@ describe('MyBookingsPage /me', () => {
     expect(list[1]).toHaveTextContent(/Отменить можно до 14 января 2030, 10:00/);
     expect(within(list[0]!).getByRole('link', { name: 'Танцы на Неве' })).toHaveAttribute('href', '/b/neva');
     expect(calls.find((c) => c.path === apiPaths.myBookings)?.search).toBe('?scope=upcoming');
-    expect(screen.getByText(/Анна, \+79990000001/)).toBeInTheDocument();
+    expect(screen.getByText(/Анна, \+7 999 000-00-01/)).toBeInTheDocument();
   });
 
   it('filters by business when bookings span several companies', async () => {
@@ -149,7 +149,12 @@ describe('MyBookingsPage /me', () => {
     renderWithProviders(<MyBookingsPage />);
     const [card] = await cards();
     expect(card).toHaveTextContent(
-      /Срок онлайн-отмены истёк \(14 января 2030, 10:00\)\. Для отмены свяжитесь/,
+      /Срок онлайн-отмены истёк \(14 января 2030, 10:00\)\. Для отмены обратитесь в студию/,
+    );
+    // The client is pointed somewhere concrete, not just «contact the studio».
+    expect(within(card!).getByRole('link', { name: /страниц[еа] студии/ })).toHaveAttribute(
+      'href',
+      '/b/test',
     );
     expect(within(card!).queryByRole('button', { name: 'Отменить' })).not.toBeInTheDocument();
   });
