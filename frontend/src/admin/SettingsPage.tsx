@@ -127,7 +127,7 @@ function BusinessForm({ business }: { business: BusinessDto }) {
           />
           <TextInput
             label="Адрес публичной ссылки"
-            description="После смены старая ссылка перестанет работать"
+            description="Старая ссылка продолжит работать и откроет эту же страницу"
             leftSection={
               <Text size="xs" c="dimmed">
                 /b/
