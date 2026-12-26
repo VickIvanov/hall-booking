@@ -597,6 +597,29 @@ describe('quote', () => {
     expect(noSlug.statusCode).toBe(404);
   });
 
+  it('public quotes are rate-limited per address; quotes probing promo codes have a much smaller budget', async () => {
+    const { PUBLIC_PROMO_QUOTE_MAX } = await import('../src/modules/pricing/routes');
+    const t = await pricedTenant();
+    const from = { remoteAddress: '198.51.100.77' };
+    const quote = (extra: object = {}) =>
+      ctx.app.inject({
+        method: 'POST',
+        url: apiPaths.publicQuote(t.business.slug),
+        payload: body(t.hall.id, extra),
+        ...from,
+      });
+    const probes: number[] = [];
+    for (let i = 0; i <= PUBLIC_PROMO_QUOTE_MAX; i += 1)
+      probes.push((await quote({ promo_code: `GUESS${i}` })).statusCode);
+    expect(probes.slice(0, PUBLIC_PROMO_QUOTE_MAX).every((c) => c === 200)).toBe(true);
+    const blocked = await quote({ promo_code: 'P10' });
+    expect(blocked.statusCode).toBe(429);
+    expect(blocked.json().error.code).toBe('RATE_LIMITED');
+    expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+    // Plain price previews from the same visitor still work.
+    expect((await quote()).statusCode).toBe(200);
+  });
+
   it('matches the shared engine and the price stored on the booking', async () => {
     const t = await pricedTenant();
     await call(t, 'POST', apiPaths.durationDiscounts(t.business.id), { min_duration_min: 240, percent: 10 });

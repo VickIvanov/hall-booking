@@ -97,6 +97,69 @@ describe('integration endpoints admin API', () => {
     expect(gone.statusCode).toBe(404);
   });
 
+  it('SSRF guard: internal / private / loopback / metadata URLs are refused on create and update', async () => {
+    const s = await setupIntegration(ctx);
+    const url = apiPaths.endpoints(s.business.id);
+    const internal = [
+      'http://backend:3000/api/v1/businesses',
+      'http://mock-crm:4000/api/config',
+      'http://postgres:5432/',
+      'http://127.0.0.1:3000/api/docs/json',
+      'http://localhost:4000/api/reset',
+      'http://[::1]:3000/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.5/hook',
+      'http://172.17.0.1/hook',
+      'http://192.168.1.10/hook',
+      'http://2130706433/', // 127.0.0.1 as a decimal
+      'http://0x7f.1/', // 127.0.0.1, hex shorthand
+      'http://[fd00::1]/',
+      'http://crm.internal/hook',
+      'http://printer.local/hook',
+    ];
+    for (const target of internal) {
+      const res = await ctx.app.inject({
+        method: 'POST',
+        url,
+        headers: s.owner.headers,
+        payload: { name: 'x', url: target },
+      });
+      expect(res.statusCode, target).toBe(400);
+      expect(res.json().error).toMatchObject({ code: 'VALIDATION_ERROR', details: [{ path: '/url' }] });
+    }
+    const patch = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.endpoint(s.business.id, s.endpoint.id),
+      headers: s.owner.headers,
+      payload: { url: 'http://169.254.169.254/' },
+    });
+    expect(patch.statusCode).toBe(400);
+    // The demo mock CRM webhook URL is allowlisted — but only its webhook path, not the rest of the service.
+    const demo = await ctx.app.inject({
+      method: 'POST',
+      url,
+      headers: s.owner.headers,
+      payload: { name: 'demo', url: ctx.config.MOCK_CRM_WEBHOOK_URL },
+    });
+    expect(demo.statusCode, demo.body).toBe(201);
+    const sibling = new URL('/api/reset', ctx.config.MOCK_CRM_WEBHOOK_URL).toString();
+    const notDemo = await ctx.app.inject({
+      method: 'POST',
+      url,
+      headers: s.owner.headers,
+      payload: { name: 'x', url: sibling },
+    });
+    expect(notDemo.statusCode).toBe(400);
+    const ok = await ctx.app.inject({
+      method: 'POST',
+      url,
+      headers: s.owner.headers,
+      payload: { name: 'crm', url: 'https://hooks.example.com/amo?x=1' },
+    });
+    expect(ok.statusCode).toBe(201);
+  });
+
   it('tenant isolation: other businesses and anonymous users get 404 / 401', async () => {
     const a = await setupIntegration(ctx);
     const b = await setupIntegration(ctx);
@@ -195,19 +258,62 @@ describe('integration endpoints admin API', () => {
 });
 
 describe('demo seed helper', () => {
-  it('ensureMockCrmEndpoint is idempotent and uses the shared demo id/secret', async () => {
-    const { ensureMockCrmEndpoint } = await import('../src/modules/integrations/demo');
+  it('ensureMockCrmEndpoint is idempotent; the secret is random (never a repo value) and kept across runs', async () => {
+    const { ensureMockCrmEndpoint, writeMockCrmLink } = await import('../src/modules/integrations/demo');
+    const { LEAKED_DEMO_SECRET } = await import('../src/config');
     const s = await setupIntegration(ctx);
-    const id1 = await ensureMockCrmEndpoint(ctx.db, ctx.config, s.business.id);
-    const id2 = await ensureMockCrmEndpoint(ctx.db, ctx.config, s.business.id);
-    expect(id1).toBe(ctx.config.MOCK_CRM_ENDPOINT_ID);
-    expect(id2).toBe(id1);
-    const rows = await ctx.db.selectFrom('integration_endpoints').selectAll().where('id', '=', id1).execute();
+    const cfg = { ...ctx.config, MOCK_CRM_WEBHOOK_SECRET: undefined };
+    const l1 = await ensureMockCrmEndpoint(ctx.db, cfg, s.business.id);
+    const l2 = await ensureMockCrmEndpoint(ctx.db, cfg, s.business.id);
+    expect(l1.endpointId).toBe(ctx.config.MOCK_CRM_ENDPOINT_ID);
+    expect(l2).toEqual(l1);
+    expect(l1.secret).toMatch(/^whsec_/);
+    expect(l1.secret).not.toBe(LEAKED_DEMO_SECRET);
+    const rows = await ctx.db
+      .selectFrom('integration_endpoints')
+      .selectAll()
+      .where('id', '=', l1.endpointId)
+      .execute();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       business_id: s.business.id,
       url: ctx.config.MOCK_CRM_WEBHOOK_URL,
-      secret: ctx.config.MOCK_CRM_WEBHOOK_SECRET,
+      secret: l1.secret,
     });
+
+    // A database still carrying the once-published demo secret gets a fresh one on the next seed.
+    await ctx.db
+      .updateTable('integration_endpoints')
+      .set({ secret: LEAKED_DEMO_SECRET })
+      .where('id', '=', l1.endpointId)
+      .execute();
+    const l3 = await ensureMockCrmEndpoint(ctx.db, cfg, s.business.id);
+    expect(l3.secret).not.toBe(LEAKED_DEMO_SECRET);
+    // An operator-provided secret wins.
+    const l4 = await ensureMockCrmEndpoint(
+      ctx.db,
+      { ...cfg, MOCK_CRM_WEBHOOK_SECRET: 'whsec_operator_value_123456' },
+      s.business.id,
+    );
+    expect(l4.secret).toBe('whsec_operator_value_123456');
+
+    // The link file for the mock CRM container.
+    const { mkdtemp, readFile, stat } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const dir = await mkdtemp(`${tmpdir()}/hb-link-`);
+    await writeMockCrmLink(`${dir}/link.json`, l4);
+    expect(JSON.parse(await readFile(`${dir}/link.json`, 'utf8'))).toEqual({
+      endpoint_id: l4.endpointId,
+      secret: l4.secret,
+    });
+    expect((await stat(`${dir}/link.json`)).mode & 0o077).toBe(0);
+  });
+
+  it('refuses to start in production with the once-published demo secret', async () => {
+    const { loadConfig, LEAKED_DEMO_SECRET } = await import('../src/config');
+    expect(() => loadConfig({ NODE_ENV: 'production', MOCK_CRM_WEBHOOK_SECRET: LEAKED_DEMO_SECRET })).toThrow(
+      /public demo value/,
+    );
+    expect(loadConfig({ NODE_ENV: 'production' }).MOCK_CRM_WEBHOOK_SECRET).toBeUndefined();
   });
 });

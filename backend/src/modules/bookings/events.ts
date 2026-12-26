@@ -1,5 +1,5 @@
 import type { BookingSnapshot, EventSource, WebhookEventType } from '@hb/shared';
-import type { Trx } from '../db/index';
+import type { Trx } from '../../db/index';
 
 /** Stored in outbox_events.payload; the worker wraps it into WebhookPayload { id, type, occurred_at, business_id, source, data }. */
 export interface BookingEventData {

@@ -24,9 +24,26 @@ export function isApiError(err: unknown, code?: string): err is ApiError {
   return err instanceof ApiError && (code === undefined || err.code === code);
 }
 
-/** Human-readable message for notifications. */
+/** Field-level messages from a VALIDATION_ERROR `details` array (deduplicated, at most 3). */
+export function validationMessages(details: unknown): string[] {
+  if (!Array.isArray(details)) return [];
+  const out: string[] = [];
+  for (const item of details) {
+    const msg = item && typeof item === 'object' ? (item as { message?: unknown }).message : undefined;
+    if (typeof msg === 'string' && msg.trim() && !out.includes(msg.trim())) out.push(msg.trim());
+  }
+  return out.slice(0, 3);
+}
+
+/** Human-readable message for notifications. Validation errors show their field messages, not the bare title. */
 export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) return err.message;
+  if (err instanceof ApiError) {
+    if (err.code === 'VALIDATION_ERROR') {
+      const fields = validationMessages(err.details);
+      if (fields.length) return fields.join('; ');
+    }
+    return err.message;
+  }
   if (err instanceof Error) return err.message;
   return 'Неизвестная ошибка';
 }

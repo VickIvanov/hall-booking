@@ -24,8 +24,10 @@ export const ErrorCode = z.enum([
   'HALL_INACTIVE', // 422
   'PROMO_INVALID', // 422 — unknown / expired / exhausted promo code
   'CANCEL_POLICY', // 422 — too late to cancel by client per cancel_policy_hours
+  'BOOKING_LIMIT', // 422 — client already holds the maximum of live future bookings in this business
   'IDEMPOTENCY_KEY_REUSED', // 422 — same Idempotency-Key with a different request body
   'IDEMPOTENCY_IN_PROGRESS', // 409 — same key still being processed
+  'IN_FLIGHT', // 409 — webhook delivery attempt in progress (manual retry refused)
   'UNPROCESSABLE', // 422 — generic business rule
   'RATE_LIMITED', // 429
   'INTERNAL', // 500

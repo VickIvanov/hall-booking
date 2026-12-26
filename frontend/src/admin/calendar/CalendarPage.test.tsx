@@ -13,6 +13,7 @@ const DATE = '2030-01-07'; // Monday, far future → nothing is "past"
 function setup(
   bookings: BookingDto[] = [],
   overrides: Record<string, Parameters<typeof mockApi>[0][string]> = {},
+  query = '',
 ) {
   const halls = [hall(), hall({ id: HALL_B, name: 'Малый зал', slot_step_min: 60, working_hours: [] })];
   const api = mockApi({
@@ -31,7 +32,7 @@ function setup(
     <Routes>
       <Route path="/admin/:bid/calendar" element={<CalendarPage />} />
     </Routes>,
-    { route: `/admin/${BID}/calendar?date=${DATE}` },
+    { route: `/admin/${BID}/calendar?date=${DATE}${query}` },
   );
   return api;
 }
@@ -41,8 +42,10 @@ afterEach(() => vi.unstubAllGlobals());
 describe('CalendarPage', () => {
   it('shows halls as columns, bookings as blocks and closed halls as non-clickable', async () => {
     const api = setup([booking({ client_name: 'Мария', status: 'pending' })]);
-    expect(await screen.findByText('Большой зал')).toBeInTheDocument();
-    expect(screen.getByText('Малый зал')).toBeInTheDocument();
+    // hall names are column headers of the grid (the hall filter dropdown repeats them)
+    const grid = await screen.findByTestId('day-grid');
+    expect(await within(grid).findByText('Большой зал')).toBeInTheDocument();
+    expect(within(grid).getByText('Малый зал')).toBeInTheDocument();
     const block = await screen.findByRole('button', { name: /Мария, 10:00–12:00/ });
     expect(block).toBeInTheDocument();
 
@@ -97,6 +100,19 @@ describe('CalendarPage', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
+  it('status and payment switches are full-width and stacked so no option is clipped on phones', async () => {
+    setup();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Забронировать Большой зал в 14:00' }));
+    const dialog = await screen.findByRole('dialog');
+    const block = within(dialog).getByTestId('status-payment');
+    const controls = block.querySelectorAll('.mantine-SegmentedControl-root');
+    expect(controls).toHaveLength(2);
+    controls.forEach((c) => expect(c).toHaveAttribute('data-full-width', 'true'));
+    expect(within(block).getByText('Ожидает')).toBeInTheDocument();
+    expect(within(block).getByText('Оплачено')).toBeInTheDocument();
+  });
+
   it('shows a clear message when the slot was taken concurrently (409 SLOT_TAKEN)', async () => {
     setup([], {
       [`POST ${apiPaths.bookings(BID)}`]: () => apiError(409, 'SLOT_TAKEN', 'Это время уже занято'),
@@ -144,6 +160,38 @@ describe('CalendarPage', () => {
     expect(await within(drawer).findByTestId('booking-error')).toHaveTextContent('изменили в другом месте');
   });
 
+  it('move form quotes the new slot and shows the new price next to the old one', async () => {
+    const b = booking({ client_name: 'Вера', version: 1 });
+    const api = setup([b], {
+      [`POST ${apiPaths.adminQuote(BID)}`]: (req) => {
+        const body = req.body as { hall_id: string; starts_at: string; ends_at: string };
+        return ok({
+          ...body,
+          duration_min: 120,
+          breakdown: breakdown(450_000),
+          total: 450_000,
+          promo_error: null,
+        });
+      },
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Вера, 10:00–12:00/ }));
+    const drawer = await screen.findByRole('dialog');
+    expect(within(drawer).getAllByText(/3\s000/).length).toBeGreaterThan(0);
+    await user.click(within(drawer).getByRole('button', { name: 'Перенести' }));
+    const quoteRow = await within(drawer).findByTestId('move-quote');
+    await waitFor(() => expect(quoteRow).toHaveTextContent(/Новая стоимость:\s*4\s500/));
+    expect(quoteRow).toHaveTextContent(/было 3\s000/);
+    expect(api.callsTo('POST', apiPaths.adminQuote(BID)).at(-1)!.body).toEqual({
+      hall_id: HALL_A,
+      starts_at: '2030-01-07T07:00:00.000Z',
+      ends_at: '2030-01-07T09:00:00.000Z',
+    });
+    // the breakdown below shows the new price, not the stale one
+    expect(within(drawer).getByTestId('move-breakdown')).toHaveTextContent(/4\s500/);
+    expect(within(drawer).getByTestId('move-breakdown')).not.toHaveTextContent(/3\s000/);
+  });
+
   it('cancel asks for confirmation and sends reason + version', async () => {
     const b = booking({ client_name: 'Пётр', version: 2 });
     const api = setup([b], {
@@ -185,5 +233,33 @@ describe('CalendarPage', () => {
       { route: `/admin/${BID}/calendar` },
     );
     expect(await screen.findByText('Добавьте первый зал')).toBeInTheDocument();
+  });
+
+  it('date toolbar wraps on narrow screens instead of pushing «Сегодня» off-screen', async () => {
+    setup();
+    const nav = await screen.findByTestId('calendar-date-nav');
+    expect(within(nav).getByRole('button', { name: 'Сегодня' })).toBeInTheDocument();
+    expect(nav.getAttribute('style') ?? '').not.toMatch(/--group-wrap:\s*nowrap/);
+  });
+
+  it('hall filter narrows the columns, lives in the URL and is remembered per business', async () => {
+    setup();
+    const user = userEvent.setup();
+    expect(await screen.findByTestId(`hall-col-${HALL_A}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`hall-col-${HALL_B}`)).toBeInTheDocument();
+    await user.click(screen.getByRole('textbox', { name: 'Залы' }));
+    await user.click(await screen.findByRole('option', { name: 'Малый зал' }));
+    await waitFor(() => expect(screen.queryByTestId(`hall-col-${HALL_A}`)).not.toBeInTheDocument());
+    expect(screen.getByTestId(`hall-col-${HALL_B}`)).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(`hb.calendar-filter.${BID}`)!)).toEqual({
+      locationId: null,
+      hallIds: [HALL_B],
+    });
+  });
+
+  it('opens with the hall filter from the URL', async () => {
+    setup([], {}, `&halls=${HALL_B}`);
+    expect(await screen.findByTestId(`hall-col-${HALL_B}`)).toBeInTheDocument();
+    expect(screen.queryByTestId(`hall-col-${HALL_A}`)).not.toBeInTheDocument();
   });
 });

@@ -9,3 +9,6 @@ test-results/
 playwright-report/
 blob-report/
 .idea/
+.data/
+# ad-hoc local e2e helper scripts
+e2e/_*.mjs

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { apiPaths, type BookingDto } from '@hb/shared';
+import { apiPaths, MAX_PRICE_PER_HOUR, type AdminUpdateBookingResponse, type BookingDto } from '@hb/shared';
 import { createBusiness, createHall, createTestContext, createUser, type TestContext } from './helpers';
 import {
   adminCreate,
@@ -386,7 +386,7 @@ describe('move / edit with optimistic locking', () => {
       payload: { version: 1, hall_id: hall2.id, starts_at: msk(DAY, '14:00') },
     });
     expect(res.statusCode).toBe(200);
-    const moved = res.json<BookingDto>();
+    const moved = res.json<AdminUpdateBookingResponse>();
     expect(moved).toMatchObject({
       hall_id: hall2.id,
       starts_at: msk(DAY, '14:00'),
@@ -395,6 +395,8 @@ describe('move / edit with optimistic locking', () => {
       version: 2,
     });
     expect(res.headers.etag).toBe('"2"');
+    // The re-price is reported so the UI can warn (surcharge / refund), here for an unpaid booking.
+    expect(moved.price_change).toEqual({ previous_total: 200000, new_total: 100000, paid: false });
     const events = await outboxFor(ctx.db, b.id);
     expect(events.map((e) => e.type)).toEqual(['booking.created', 'booking.updated']);
     const payload = events[1]!.payload as { previous: Record<string, unknown>; booking: { version: number } };
@@ -405,6 +407,39 @@ describe('move / edit with optimistic locking', () => {
       total_price: 200000,
     });
     expect(payload.booking.version).toBe(2);
+  });
+
+  it('moving a paid booking reports the price difference; edits that keep the price report nothing', async () => {
+    const { owner, business, location, hall } = await setupBusiness(ctx);
+    const cheap = await createHall(ctx.db, business, location, {
+      name: 'Дешёвый',
+      base_price_per_hour: 50000,
+    });
+    const b = (
+      await adminCreate(ctx, owner.headers, business.id, {
+        ...bookingBody(hall.id, DAY, '10:00', '12:00'),
+        payment_status: 'paid',
+      })
+    ).json<BookingDto>();
+    const comment = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.booking(business.id, b.id),
+      headers: owner.headers,
+      payload: { version: 1, comment: 'без изменения цены' },
+    });
+    expect(comment.json().price_change).toBeUndefined();
+    const moved = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.booking(business.id, b.id),
+      headers: owner.headers,
+      payload: { version: 2, hall_id: cheap.id },
+    });
+    expect(moved.statusCode).toBe(200);
+    expect(moved.json()).toMatchObject({
+      payment_status: 'paid',
+      total_price: 100000,
+      price_change: { previous_total: 200000, new_total: 100000, paid: true },
+    });
   });
 
   it('stale version → 409 VERSION_CONFLICT with current_version; If-Match works; version required', async () => {
@@ -509,6 +544,144 @@ describe('move / edit with optimistic locking', () => {
     });
     expect(edit.statusCode).toBe(409);
     expect(edit.json().error.code).toBe('INVALID_TRANSITION');
+  });
+});
+
+describe('money bounds', () => {
+  it('the most expensive allowed hall still books a full day: quote and booking agree, no 500', async () => {
+    const { owner, business, location } = await setupBusiness(ctx);
+    const create = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.halls(business.id),
+      headers: owner.headers,
+      payload: {
+        name: 'Дворец',
+        base_price_per_hour: MAX_PRICE_PER_HOUR,
+        location_id: location.id,
+        min_duration_min: 60,
+        working_hours: [1, 2, 3, 4, 5, 6, 7].map((weekday) => ({
+          weekday,
+          opens_at: '00:00',
+          closes_at: '24:00',
+        })),
+      },
+    });
+    expect(create.statusCode, create.body).toBe(201);
+    const hallId = create.json().id as string;
+    const body = { hall_id: hallId, starts_at: msk(DAY, '00:00'), ends_at: msk('2030-01-09', '00:00') };
+    const quote = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.adminQuote(business.id),
+      headers: owner.headers,
+      payload: body,
+    });
+    expect(quote.statusCode, quote.body).toBe(200);
+    const booking = await adminCreate(ctx, owner.headers, business.id, {
+      ...body,
+      client_name: 'Олигарх',
+      client_phone: '+79990001122',
+    });
+    expect(booking.statusCode, booking.body).toBe(201);
+    expect(booking.json().total_price).toBe(quote.json().total);
+    expect(booking.json().total_price).toBe(24 * MAX_PRICE_PER_HOUR);
+  });
+});
+
+describe('promo codes and cancellation', () => {
+  it('cancelling a booking gives its promo code use back, so a single-use code can be used again', async () => {
+    const { owner, business, hall } = await setupBusiness(ctx);
+    await ctx.db
+      .insertInto('promo_codes')
+      .values({ business_id: business.id, code: 'ONCE', percent: 10, max_uses: 1 })
+      .execute();
+    const used = async () =>
+      (
+        await ctx.db
+          .selectFrom('promo_codes')
+          .select('used_count')
+          .where('business_id', '=', business.id)
+          .executeTakeFirstOrThrow()
+      ).used_count;
+    const b = await adminCreate(ctx, owner.headers, business.id, {
+      ...bookingBody(hall.id, DAY, '10:00', '11:00'),
+      promo_code: 'ONCE',
+    });
+    expect(b.statusCode, b.body).toBe(201);
+    expect(await used()).toBe(1);
+    const cancel = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.bookingCancel(business.id, b.json().id),
+      headers: owner.headers,
+      payload: {},
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect(await used()).toBe(0);
+    const again = await adminCreate(ctx, owner.headers, business.id, {
+      ...bookingBody(hall.id, DAY, '10:00', '11:00'),
+      promo_code: 'ONCE',
+    });
+    expect(again.statusCode, again.body).toBe(201);
+    expect(again.json().promo_code_id).not.toBeNull();
+    expect(await used()).toBe(1);
+  });
+});
+
+describe('editing a session that has already started', () => {
+  it('extends or moves an ongoing booking to another hall; newly occupied past time is still rejected', async () => {
+    const { owner, business, location, hall } = await setupBusiness(ctx);
+    const hall2 = await createHall(ctx.db, business, location, { name: 'Запасной' });
+    const b = (
+      await adminCreate(ctx, owner.headers, business.id, bookingBody(hall.id, DAY, '10:00', '12:00'))
+    ).json<BookingDto>();
+    const url = apiPaths.booking(business.id, b.id);
+    ctx.clock.current = new Date(msk(DAY, '11:00')); // session in progress
+    const extend = await ctx.app.inject({
+      method: 'PATCH',
+      url,
+      headers: owner.headers,
+      payload: { version: 1, ends_at: msk(DAY, '12:30') },
+    });
+    expect(extend.statusCode, extend.body).toBe(200);
+    expect(extend.json()).toMatchObject({
+      starts_at: msk(DAY, '10:00'),
+      ends_at: msk(DAY, '12:30'),
+      version: 2,
+    });
+
+    const swap = await ctx.app.inject({
+      method: 'PATCH',
+      url,
+      headers: owner.headers,
+      payload: { version: 2, hall_id: hall2.id },
+    });
+    expect(swap.statusCode, swap.body).toBe(200);
+    expect(swap.json()).toMatchObject({ hall_id: hall2.id, starts_at: msk(DAY, '10:00') });
+
+    // Moving the start (to another past or present-overlapping time) is creating new past time → 422.
+    const shift = await ctx.app.inject({
+      method: 'PATCH',
+      url,
+      headers: owner.headers,
+      payload: { version: 3, starts_at: msk(DAY, '09:30'), ends_at: msk(DAY, '12:30') },
+    });
+    expect(shift.json().error.code).toBe('IN_PAST');
+    // Shrinking it so that it ends before now is not an "ongoing" booking any more.
+    const shrink = await ctx.app.inject({
+      method: 'PATCH',
+      url,
+      headers: owner.headers,
+      payload: { version: 3, ends_at: msk(DAY, '11:00') },
+    });
+    expect(shrink.json().error.code).toBe('IN_PAST');
+    // A finished booking cannot be re-opened by extending it.
+    ctx.clock.current = new Date(msk(DAY, '13:00'));
+    const late = await ctx.app.inject({
+      method: 'PATCH',
+      url,
+      headers: owner.headers,
+      payload: { version: 3, ends_at: msk(DAY, '14:00') },
+    });
+    expect(late.json().error.code).toBe('IN_PAST');
   });
 });
 

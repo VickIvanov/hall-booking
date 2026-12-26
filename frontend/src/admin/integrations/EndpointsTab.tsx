@@ -18,6 +18,7 @@ import {
   Tooltip,
 } from '@mantine/core';
 import {
+  IconAlertTriangle,
   IconEye,
   IconEyeOff,
   IconPencil,
@@ -26,24 +27,34 @@ import {
   IconTrash,
   IconWebhook,
 } from '@tabler/icons-react';
-import { WEBHOOK_EVENT_TYPES, type IntegrationEndpointDto, type WebhookEventType } from '@hb/shared';
+import {
+  WEBHOOK_EVENT_TYPES,
+  type EndpointWithSecretDto,
+  type IntegrationEndpointDto,
+  type WebhookEventType,
+} from '@hb/shared';
 import { useEndpointMutations, useEndpointSecret, useEndpoints } from '../api/integrations';
 import { CodeBlock, CopyField } from '../components/CopyField';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { notifySuccess } from '../components/notify';
 import { EmptyState, QueryState } from '../components/QueryState';
 import { buildInboundCurl } from '../lib/curl';
-import { emptyEndpointForm, EVENT_LABEL, validateEndpoint, type EndpointForm } from './labels';
-
-const MOCK_URLS = [
-  { label: 'Мок CRM (docker)', url: 'http://mock-crm:4000/webhooks/hall-booking' },
-  { label: 'Мок CRM (локально)', url: 'http://localhost:4000/webhooks/hall-booking' },
-];
+import {
+  emptyEndpointForm,
+  EVENT_LABEL,
+  isMockCrmUrl,
+  MOCK_CRM_UI_URL,
+  MOCK_CRM_URLS,
+  validateEndpoint,
+  type EndpointForm,
+} from './labels';
 
 export function EndpointsTab({ bid }: { bid: string }) {
   const endpoints = useEndpoints(bid);
   const m = useEndpointMutations(bid);
   const [editing, setEditing] = useState<{ id: string | null; values: EndpointForm } | null>(null);
+  // Endpoint whose secret / id must be copied into the mock CRM (it checks signatures with one configured secret).
+  const [mockSetup, setMockSetup] = useState<{ id: string; secret: string | null } | null>(null);
 
   return (
     <Stack>
@@ -72,9 +83,11 @@ export function EndpointsTab({ bid }: { bid: string }) {
             description={
               <>
                 Подключите CRM, чтобы она узнавала о бронированиях. Для демо есть мок amoCRM:{' '}
-                <Anchor href="http://localhost:4000" target="_blank" size="sm">
+                <Anchor href={MOCK_CRM_UI_URL} target="_blank" size="sm">
                   localhost:4000
                 </Anchor>
+                . После подключения скопируйте секрет и ID подключения в настройки мок CRM, иначе он отклонит
+                вебхуки с ошибкой 401.
               </>
             }
           />
@@ -84,6 +97,7 @@ export function EndpointsTab({ bid }: { bid: string }) {
               key={ep.id}
               bid={bid}
               ep={ep}
+              onMockSetup={() => setMockSetup({ id: ep.id, secret: null })}
               onEdit={() =>
                 setEditing({
                   id: ep.id,
@@ -127,14 +141,32 @@ export function EndpointsTab({ bid }: { bid: string }) {
                 );
               else
                 m.create.mutate(body, {
-                  onSuccess: () => {
+                  onSuccess: (created: EndpointWithSecretDto) => {
                     notifySuccess(
                       'Система подключена. Секрет для проверки подписи — в карточке подключения.',
                     );
                     setEditing(null);
+                    if (isMockCrmUrl(created.url)) setMockSetup({ id: created.id, secret: created.secret });
                   },
                 });
             }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        opened={mockSetup !== null}
+        onClose={() => setMockSetup(null)}
+        title="Настройте мок CRM"
+        size="lg"
+        centered
+      >
+        {mockSetup && (
+          <MockCrmSetup
+            bid={bid}
+            endpointId={mockSetup.id}
+            knownSecret={mockSetup.secret}
+            onDone={() => setMockSetup(null)}
           />
         )}
       </Modal>
@@ -142,7 +174,70 @@ export function EndpointsTab({ bid }: { bid: string }) {
   );
 }
 
-function EndpointCard({ bid, ep, onEdit }: { bid: string; ep: IntegrationEndpointDto; onEdit: () => void }) {
+/**
+ * The bundled mock CRM verifies webhook signatures with ONE secret and signs inbound events for ONE endpoint id.
+ * A newly connected endpoint has its own secret, so the admin must paste it there — otherwise every delivery gets 401.
+ */
+function MockCrmSetup({
+  bid,
+  endpointId,
+  knownSecret,
+  onDone,
+}: {
+  bid: string;
+  endpointId: string;
+  knownSecret: string | null;
+  onDone: () => void;
+}) {
+  const fetched = useEndpointSecret(bid, endpointId, knownSecret === null);
+  const secret = knownSecret ?? fetched.data?.secret ?? null;
+  return (
+    <Stack data-testid="mock-crm-setup">
+      <Text size="sm">
+        Мок CRM проверяет подпись вебхуков одним секретом. Чтобы он принимал события этого подключения и мог
+        отправлять входящие события обратно:
+      </Text>
+      <Stack gap={4} component="ol" style={{ paddingLeft: 20, margin: 0 }}>
+        <Text component="li" size="sm">
+          Откройте мок CRM:{' '}
+          <Anchor href={MOCK_CRM_UI_URL} target="_blank" rel="noreferrer" size="sm">
+            {MOCK_CRM_UI_URL.replace('http://', '')}
+          </Anchor>
+        </Text>
+        <Text component="li" size="sm">
+          В блоке настроек вставьте секрет и ID подключения ниже и нажмите «Сохранить».
+        </Text>
+        <Text component="li" size="sm">
+          Создайте или измените бронирование — событие появится в мок CRM, а в журнале доставок будет
+          «Доставлено».
+        </Text>
+      </Stack>
+      <CopyField label="Секрет подключения (secret)" value={secret ?? 'загрузка…'} size="sm" />
+      <CopyField label="ID подключения (endpoint_id)" value={endpointId} size="sm" />
+      <Alert color="yellow" icon={<IconAlertTriangle size={18} />} p="sm">
+        <Text size="sm">
+          Мок CRM хранит только одно подключение: после замены секрета демо-подключение другого бизнеса
+          (например, «Студия Ипанема (демо)») начнёт получать 401, пока вы не вернёте его секрет.
+        </Text>
+      </Alert>
+      <Group justify="flex-end">
+        <Button onClick={onDone}>Готово</Button>
+      </Group>
+    </Stack>
+  );
+}
+
+function EndpointCard({
+  bid,
+  ep,
+  onEdit,
+  onMockSetup,
+}: {
+  bid: string;
+  ep: IntegrationEndpointDto;
+  onEdit: () => void;
+  onMockSetup: () => void;
+}) {
   const m = useEndpointMutations(bid);
   const [reveal, setReveal] = useState(false);
   const secret = useEndpointSecret(bid, ep.id, reveal);
@@ -190,6 +285,17 @@ function EndpointCard({ bid, ep, onEdit }: { bid: string; ep: IntegrationEndpoin
         </Group>
 
         <CopyField label="Исходящие вебхуки отправляются на" value={ep.url} size="sm" />
+        {isMockCrmUrl(ep.url) && (
+          <Group gap="xs">
+            <Text size="xs" c="dimmed">
+              Это мок CRM: в его настройках должны стоять секрет и ID этого подключения, иначе вебхуки получат
+              401.
+            </Text>
+            <Anchor component="button" type="button" size="xs" onClick={onMockSetup}>
+              Как настроить мок CRM
+            </Anchor>
+          </Group>
+        )}
         <Group gap={6}>
           <Text size="sm" c="dimmed">
             События:
@@ -331,7 +437,7 @@ function EndpointFormView({
           required
         />
         <Group gap="xs">
-          {MOCK_URLS.map((u) => (
+          {MOCK_CRM_URLS.map((u) => (
             <Button
               key={u.url}
               size="compact-xs"
@@ -342,6 +448,11 @@ function EndpointFormView({
             </Button>
           ))}
         </Group>
+        {isMockCrmUrl(v.url) && (
+          <Text size="xs" c="dimmed">
+            После сохранения покажем секрет и ID — их нужно вставить в настройки мок CRM (localhost:4000).
+          </Text>
+        )}
         <Checkbox.Group
           label="События"
           value={v.event_types}

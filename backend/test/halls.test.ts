@@ -103,7 +103,10 @@ describe('halls CRUD', () => {
       { name: 'x', slot_step_min: 7 },
       { name: 'x', base_price_per_hour: -1 },
       { name: 'x', base_price_per_hour: 10.5 },
+      { name: 'x', base_price_per_hour: 3_000_000_000 }, // above int4: was a 500
+      { name: 'x', base_price_per_hour: 50_000_001 }, // 24 h of it would overflow the booking total
       { name: 'x', capacity: 0 },
+      { name: 'x', capacity: 3_000_000_000 }, // int4 overflow in the DB → 400, not 500
       { name: 'x', min_duration_min: 0 },
       { name: 'x', working_hours: [{ weekday: 8, opens_at: '09:00', closes_at: '10:00' }] },
       { name: 'x', working_hours: [{ weekday: 1, opens_at: '10:00', closes_at: '09:00' }] },

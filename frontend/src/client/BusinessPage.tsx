@@ -41,6 +41,7 @@ import {
 } from './booking/slots';
 import classes from './booking/booking.module.css';
 import { CancelPolicyText } from './CancelPolicyText';
+import { locationLabel } from './text';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const AVAILABILITY_REFRESH_MS = 60_000;
@@ -162,9 +163,16 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
   };
 
   if (booked) {
+    const bookedHall = business.halls.find((h) => h.id === booked.hall.id);
+    const bookedLocation = business.locations.find((l) => l.id === bookedHall?.location_id);
     return (
       <BookingSuccess
         booking={booked}
+        location={
+          bookedLocation && (business.locations.length > 1 || bookedLocation.address)
+            ? locationLabel(bookedLocation)
+            : null
+        }
         cancelPolicyHours={business.cancel_policy_hours}
         onBookMore={() => setBooked(null)}
       />
@@ -202,6 +210,7 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
               availability={byHall}
               value={hall?.id ?? null}
               onChange={(id) => updateParams({ hall: id })}
+              locations={business.locations}
             />
           </Section>
           <Section title="Дата">

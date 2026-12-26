@@ -87,6 +87,21 @@ export const AdminUpdateBookingBody = z.object({
   status: z.enum(['pending', 'confirmed']).optional(),
 });
 export type AdminUpdateBookingBody = z.input<typeof AdminUpdateBookingBody>;
+/**
+ * PATCH response: the booking plus, when the move changed the price, what it was before — a booking that is already
+ * paid keeps payment_status 'paid', so the UI should tell the admin about the difference (surcharge / refund).
+ */
+export const AdminUpdateBookingResponse = BookingDto.extend({
+  price_change: z
+    .object({
+      previous_total: Money,
+      new_total: Money,
+      /** Booking was paid before the change: new_total − previous_total is to be collected (> 0) or refunded. */
+      paid: z.boolean(),
+    })
+    .optional(),
+});
+export type AdminUpdateBookingResponse = z.infer<typeof AdminUpdateBookingResponse>;
 
 // POST /api/v1/businesses/:bid/bookings/:id/cancel → BookingDto (frees the slot)
 export const CancelBookingBody = z.object({

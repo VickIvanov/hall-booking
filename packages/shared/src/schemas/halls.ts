@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { LocalTime, LocalTimeEnd, Money, Uuid, Weekday } from './common';
+import { LocalTime, LocalTimeEnd, Money, PriceInput, Uuid, Weekday } from './common';
 
 /** One open interval of a hall on an ISO weekday, local time. closes_at may be "24:00". */
 export const WorkingHoursInterval = z
@@ -62,7 +62,7 @@ export const CreateHallBody = z.object({
   description: z.string().trim().max(2000).nullable().optional(),
   capacity: z.number().int().positive().nullable().optional(),
   area_m2: z.number().positive().nullable().optional(),
-  base_price_per_hour: Money.default(0),
+  base_price_per_hour: PriceInput.default(0),
   min_duration_min: z.number().int().min(5).max(1440).default(60),
   slot_step_min: SlotStep.default(30),
   is_active: z.boolean().default(true),
@@ -81,7 +81,7 @@ export const UpdateHallBody = z
     description: z.string().trim().max(2000).nullable(),
     capacity: z.number().int().positive().nullable(),
     area_m2: z.number().positive().nullable(),
-    base_price_per_hour: Money,
+    base_price_per_hour: PriceInput,
     min_duration_min: z.number().int().min(5).max(1440),
     slot_step_min: SlotStep,
     is_active: z.boolean(),

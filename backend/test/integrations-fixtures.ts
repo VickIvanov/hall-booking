@@ -7,6 +7,7 @@ import type { Db } from '../src/db/index';
 import type { Booking } from '../src/db/types';
 import { withTx } from '../src/lib/tx';
 import { cancelBooking, createBooking, updateBooking } from '../src/modules/bookings/service';
+import type { ResolveHost } from '../src/lib/url-guard';
 import { createWorker, type Worker } from '../src/worker';
 import { createBusiness, createHall, createUser, type TestContext } from './helpers';
 
@@ -129,9 +130,18 @@ export function fakeFetch(
   return { fetch: fn, requests };
 }
 
+/** Test DNS: every name resolves to a public documentation-free address unless a test overrides it. */
+export const publicDns: ResolveHost = async () => ['93.184.215.14'];
+
 export function makeWorker(
   ctx: { db: Db; config: Config },
-  deps: { fetch: typeof fetch; now?: () => Date; random?: () => number; config?: Partial<Config> },
+  deps: {
+    fetch: typeof fetch;
+    now?: () => Date;
+    random?: () => number;
+    config?: Partial<Config>;
+    resolveHost?: ResolveHost;
+  },
 ): Worker {
   return createWorker({
     db: ctx.db,
@@ -140,6 +150,9 @@ export function makeWorker(
     fetch: deps.fetch,
     now: deps.now,
     random: deps.random ?? (() => 0.5),
+    resolveHost: deps.resolveHost ?? publicDns,
+    // Retention runs on the worker clock, which tests move years ahead — it would purge the test's own rows.
+    housekeeping: false,
   });
 }
 
@@ -188,7 +201,7 @@ export async function resetWorkerState(db: Db) {
 export async function runUntilIdle(worker: Worker, max = 30) {
   for (let i = 0; i < max; i += 1) {
     const r = await worker.tick();
-    if (r.dispatched + r.delivered + r.failed + r.dead === 0) return;
+    if (r.dispatched + r.delivered + r.failed + r.dead + r.lost === 0) return;
   }
   throw new Error('worker did not become idle');
 }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ActionIcon, Badge, Button, Group, Select, Switch, Text, Tooltip } from '@mantine/core';
+import { ActionIcon, Badge, Button, Group, MultiSelect, Select, Switch, Text, Tooltip } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
 import { IconChevronLeft, IconChevronRight, IconPlus, IconBuildingWarehouse } from '@tabler/icons-react';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -15,6 +15,14 @@ import { DayGrid } from './calendar/DayGrid';
 import { BookingDrawer } from './calendar/BookingDrawer';
 import { CreateBookingModal, type CreateBookingInitial } from './calendar/CreateBookingModal';
 import { dayRange, fromDateString, shiftDate, toDateString } from './calendar/dayRange';
+import {
+  filterFromParams,
+  loadStoredFilter,
+  storeFilter,
+  visibleHallsFor,
+  writeFilterParams,
+  type CalendarFilter,
+} from './calendar/filters';
 import { useBid } from './useBid';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -55,7 +63,12 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
   const now = useNow();
   const halls = useHalls(bid);
   const locations = useLocations(bid);
-  const [locationId, setLocationId] = useState<string | null>(null);
+  const [storedFilter] = useState(() => loadStoredFilter(bid));
+  const filter = useMemo(() => filterFromParams(params) ?? storedFilter, [params, storedFilter]);
+  const setFilter = (next: CalendarFilter) => {
+    storeFilter(bid, next);
+    setParams((p) => writeFilterParams(p, next), { replace: true });
+  };
   const [showCancelled, setShowCancelled] = useState(false);
   const range = useMemo(() => dayRange(date, tz), [date, tz]);
   const bookings = useBookings(bid, range, showCancelled);
@@ -69,12 +82,13 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
   }, [selection, bookings.data]);
 
   const allHalls = useMemo(() => halls.data ?? [], [halls.data]);
-  const visibleHalls = useMemo(() => {
-    const withBookings = new Set((bookings.data ?? []).map((b) => b.hall_id));
-    return allHalls.filter(
-      (h) => (h.is_active || withBookings.has(h.id)) && (!locationId || h.location_id === locationId),
-    );
-  }, [allHalls, bookings.data, locationId]);
+  const visibleHalls = useMemo(
+    () => visibleHallsFor(allHalls, filter, new Set((bookings.data ?? []).map((b) => b.hall_id))),
+    [allHalls, bookings.data, filter],
+  );
+  const hallChoices = allHalls
+    .filter((h) => h.is_active && (!filter.locationId || h.location_id === filter.locationId))
+    .map((h) => ({ value: h.id, label: h.name }));
   const activeHalls = allHalls.filter((h) => h.is_active);
   const isToday = date === todayIn(tz);
   const dayBookings = (bookings.data ?? []).filter((b) => b.status !== 'cancelled');
@@ -97,7 +111,7 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
   return (
     <>
       <Group justify="space-between" mb="md" gap="sm">
-        <Group gap="xs" wrap="nowrap">
+        <Group gap="xs" data-testid="calendar-date-nav">
           <Tooltip label="Предыдущий день">
             <ActionIcon
               variant="default"
@@ -113,7 +127,7 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
             value={fromDateString(date)}
             onChange={(d) => d && setDate(toDateString(d))}
             valueFormat="dd, D MMMM YYYY"
-            w={210}
+            w={{ base: 180, sm: 210 }}
           />
           <Tooltip label="Следующий день">
             <ActionIcon
@@ -135,10 +149,24 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
               aria-label="Локация"
               placeholder="Все локации"
               data={(locations.data ?? []).map((l) => ({ value: l.id, label: l.name }))}
-              value={locationId}
-              onChange={setLocationId}
+              value={filter.locationId}
+              onChange={(locationId) => setFilter({ locationId, hallIds: [] })}
               clearable
-              w={200}
+              w={{ base: '100%', xs: 200 }}
+            />
+          )}
+          {activeHalls.length > 1 && (
+            <MultiSelect
+              aria-label="Залы"
+              placeholder={filter.hallIds.length ? undefined : 'Все залы'}
+              data={hallChoices}
+              value={filter.hallIds.filter((id) => hallChoices.some((c) => c.value === id))}
+              onChange={(hallIds) => setFilter({ ...filter, hallIds })}
+              searchable
+              clearable
+              hidePickedOptions
+              maxDropdownHeight={280}
+              w={{ base: '100%', xs: 260 }}
             />
           )}
           <Switch

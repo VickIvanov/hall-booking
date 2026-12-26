@@ -358,26 +358,24 @@ test('CRM fails twice → the worker retries with backoff and delivers once', as
 });
 
 test('dead delivery (attempts exhausted) is retried manually from the deliveries log', async ({ page }) => {
+  // The worker exhausts the attempts on its own (a manual retry resets the attempt budget, so it cannot be used to
+  // reach `dead`). The isolated e2e stack (scripts/e2e-stack.sh) runs with WEBHOOK_MAX_ATTEMPTS=3 and a 4 s backoff
+  // base, so this takes ~15 s; against a stack with production defaults it is skipped.
+  test.skip(process.env.E2E_FAST_RETRIES !== '1', 'needs the e2e stack (scripts/e2e-stack.sh)');
   test.setTimeout(120_000);
   await mock.inject({ method: 'POST', url: '/api/config', payload: { fail_next: 1000, fail_status: 500 } });
   const booking = await createBooking('20:00', '21:00');
 
-  // Drive the delivery through all attempts: each failure → manual retry now (instead of waiting for backoff).
-  let last: Delivery | undefined;
-  for (let i = 0; i < 20; i += 1) {
-    const prev = last?.attempts ?? 0;
-    await expect
-      .poll(async () => (await deliveriesOf(booking.id))[0]?.attempts ?? 0, { timeout: 15_000 })
-      .toBeGreaterThan(prev);
-    last = (await deliveriesOf(booking.id))[0]!;
-    if (last.status === 'dead') break;
-    expect(last.status).toBe('failed');
-    await owner.post(`/businesses/${business.id}/integrations/deliveries/${last.id}/retry`, {});
-  }
-  expect(last?.status).toBe('dead');
-  expect(last!.attempts).toBeGreaterThan(1);
-  expect(last!.next_attempt_at).toBeNull();
-  const attemptsWhenDead = last!.attempts;
+  await expect
+    .poll(async () => (await deliveriesOf(booking.id))[0]?.status ?? null, {
+      timeout: 60_000,
+      intervals: [1_000],
+    })
+    .toBe('dead');
+  const last = (await deliveriesOf(booking.id))[0]!;
+  expect(last.attempts).toBe(3);
+  expect(last.last_status_code).toBe(500);
+  expect(last.next_attempt_at).toBeNull();
   // Dead means no more automatic attempts.
   const injected = mock.state.stats.injected_failures;
   await page.waitForTimeout(3_000);
@@ -398,7 +396,8 @@ test('dead delivery (attempts exhausted) is retried manually from the deliveries
 
   const delivered = (await deliveriesOf(booking.id))[0]!;
   expect(delivered.status).toBe('delivered');
-  expect(delivered.attempts).toBe(attemptsWhenDead + 1);
+  // a manual retry starts a fresh attempt budget: one attempt, delivered
+  expect(delivered.attempts).toBe(1);
   const received = mockEventsOf(booking.id);
   expect(received.map((e) => e.type)).toEqual(['booking.created']);
   expect(received[0]!.deliveries).toBe(1);

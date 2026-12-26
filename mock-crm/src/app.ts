@@ -9,8 +9,10 @@
  *    GET  /api/config, POST /api/config { secret?, endpoint_id?, fail_next?, fail_status?, delay_ms? }
  *    POST /api/reset              clears events, stats and failure injection (keeps secret / endpoint id)
  *    POST /api/send-inbound       { type, booking_id | external_ref, status?, payment_status?, reason?, event_id?, repeat? }
+ *  With `adminPassword` set (MOCK_CRM_ADMIN_PASSWORD), the UI and /api/* require HTTP Basic auth (any user name);
+ *  the webhook receiver stays open — it authenticates every request by its HMAC signature.
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { apiPaths, BookingStatus, PaymentStatus, WebhookPayload } from '@hb/shared';
@@ -27,6 +29,13 @@ export interface MockCrmOptions {
   /** Injectable for tests: transport for inbound calls and clock for signature checks. */
   fetch?: typeof fetch;
   now?: () => Date;
+  /** Basic-auth password for the UI and /api/* (unset = open; bind the port to localhost then). */
+  adminPassword?: string;
+  /**
+   * Re-read before handling each request: returns the current { secret, endpoint_id } link (e.g. from the file the
+   * hall-booking seed writes), or null to keep the current config.
+   */
+  linkSource?: () => Promise<Partial<MockConfig> | null>;
 }
 
 export type MockCrm = FastifyInstance & { state: MockState };
@@ -84,6 +93,31 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
   });
 
   app.get('/health', async () => ({ ok: true, target }));
+
+  if (opts.linkSource) {
+    const source = opts.linkSource;
+    app.addHook('onRequest', async () => {
+      const link = await source().catch(() => null);
+      if (link?.secret) state.config.secret = link.secret;
+      if (link?.endpoint_id) state.config.endpoint_id = link.endpoint_id;
+    });
+  }
+
+  if (opts.adminPassword) {
+    const expected = Buffer.from(opts.adminPassword);
+    app.addHook('onRequest', async (req, reply) => {
+      const path = req.url.split('?')[0] ?? '';
+      if (path === WEBHOOK_PATH || path === '/health') return;
+      const m = /^Basic (.+)$/i.exec(req.headers.authorization ?? '');
+      const password = m ? Buffer.from(m[1]!, 'base64').toString('utf8').split(':').slice(1).join(':') : '';
+      const given = Buffer.from(password);
+      if (given.length === expected.length && timingSafeEqual(given, expected)) return;
+      return reply
+        .status(401)
+        .header('www-authenticate', 'Basic realm="mock-crm", charset="UTF-8"')
+        .send({ error: { code: 'UNAUTHORIZED', message: 'Mock CRM admin password required' } });
+    });
+  }
 
   // ── Webhook receiver. Needs the exact raw body for HMAC → own JSON parser in an encapsulated context.
   await app.register(async (hook) => {

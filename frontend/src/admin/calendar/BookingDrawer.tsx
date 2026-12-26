@@ -7,6 +7,7 @@ import {
   Divider,
   Drawer,
   Group,
+  Loader,
   SegmentedControl,
   Stack,
   Text,
@@ -14,12 +15,13 @@ import {
   TextInput,
 } from '@mantine/core';
 import { IconArrowsMove, IconBan, IconCheck, IconPencil, IconRepeat } from '@tabler/icons-react';
-import type { BookingDto, HallDto, PaymentStatus } from '@hb/shared';
+import { useDebouncedValue } from '@mantine/hooks';
+import type { BookingDto, HallDto, PaymentStatus, QuoteBody } from '@hb/shared';
 import { CANCELLED_BY_LABEL, PAYMENT_LABEL, SOURCE_LABEL, STATUS_COLOR, STATUS_LABEL } from './labels';
 import { errorMessage, isApiError } from '../../api/client';
 import { formatDate, formatDateTime, formatRub, formatTime } from '../../lib/format';
 import { dayjs } from '../../lib/dayjs';
-import { useBookingMutations } from '../api/bookings';
+import { useBookingMutations, useQuote } from '../api/bookings';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { notifyError, notifySuccess } from '../components/notify';
 import { PriceBreakdownView } from '../components/PriceBreakdownView';
@@ -313,8 +315,12 @@ function BookingDetails({
         />
       )}
 
-      <Divider label="Расчёт стоимости" labelPosition="left" />
-      <PriceBreakdownView breakdown={booking.price_breakdown} tz={tz} />
+      {mode !== 'move' && (
+        <>
+          <Divider label="Расчёт стоимости" labelPosition="left" />
+          <PriceBreakdownView breakdown={booking.price_breakdown} tz={tz} />
+        </>
+      )}
     </Stack>
   );
 }
@@ -359,6 +365,29 @@ function MoveForm({
   );
   const m = useBookingMutations(bid);
 
+  // Live re-quote of the new slot: the server re-prices a moved booking by the tariffs of the new time
+  // (keeping the promo code already redeemed by this booking).
+  const target = options.value;
+  const promo = booking.price_breakdown.promo;
+  const quoteBody: QuoteBody | null =
+    !options.problem && target.hallId && target.start !== null && target.duration !== null
+      ? {
+          hall_id: target.hallId,
+          starts_at: localMinutesToIso(target.date, target.start, tz),
+          ends_at: localMinutesToIso(target.date, target.start + target.duration, tz),
+          ...(promo && { promo_code: promo.code }),
+        }
+      : null;
+  const [debouncedQuote] = useDebouncedValue(quoteBody, 300);
+  const quote = useQuote(bid, debouncedQuote);
+  const quoteIsCurrent =
+    quote.data !== undefined &&
+    quoteBody !== null &&
+    quote.data.hall_id === quoteBody.hall_id &&
+    Date.parse(quote.data.starts_at) === Date.parse(quoteBody.starts_at) &&
+    Date.parse(quote.data.ends_at) === Date.parse(quoteBody.ends_at);
+  const newPrice = quoteIsCurrent ? quote.data : undefined;
+
   const save = () => {
     if (options.problem || slot.start === null || slot.duration === null || !slot.hallId) return;
     m.update.mutate(
@@ -385,6 +414,34 @@ function MoveForm({
       <Text size="xs" c="dimmed">
         При переносе стоимость пересчитывается по тарифам нового времени.
       </Text>
+      <Group justify="space-between" wrap="nowrap" data-testid="move-quote">
+        <Text size="sm">
+          Новая стоимость:{' '}
+          {newPrice ? (
+            <b>{formatRub(newPrice.total)}</b>
+          ) : quote.error && quoteBody ? (
+            <Text span c="red" size="sm">
+              {errorMessage(quote.error)}
+            </Text>
+          ) : (
+            <Text span c="dimmed" size="sm">
+              {quoteBody ? 'считаем…' : '—'}
+            </Text>
+          )}
+        </Text>
+        <Group gap={6} wrap="nowrap">
+          {quote.isFetching && <Loader size="xs" />}
+          <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
+            было {formatRub(booking.total_price)}
+          </Text>
+        </Group>
+      </Group>
+      {newPrice?.promo_error && promo && (
+        <Text size="xs" c="dimmed">
+          Промокод {promo.code} уже применён к этому бронированию и сохранится после переноса — итог может
+          отличаться от расчёта.
+        </Text>
+      )}
       <Group justify="flex-end">
         <Button variant="default" onClick={onCancel}>
           Назад
@@ -393,6 +450,13 @@ function MoveForm({
           Перенести
         </Button>
       </Group>
+      <Divider
+        label={newPrice ? 'Расчёт стоимости (новое время)' : 'Расчёт стоимости'}
+        labelPosition="left"
+      />
+      <div data-testid="move-breakdown">
+        <PriceBreakdownView breakdown={newPrice ? newPrice.breakdown : booking.price_breakdown} tz={tz} />
+      </div>
     </Stack>
   );
 }

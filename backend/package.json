@@ -11,7 +11,8 @@
     "migrate": "tsx --env-file-if-exists=../.env scripts/migrate.ts",
     "seed": "tsx --env-file-if-exists=../.env scripts/seed.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:live": "HB_LIVE=1 vitest run test/hard/live-stack.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.1.0",

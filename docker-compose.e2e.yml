@@ -1,0 +1,35 @@
+# Isolated stack for Playwright: separate compose project (own containers, volumes and DB) on other host ports,
+# so E2E runs never touch the demo stack on 8080/4000. Used by scripts/e2e-stack.sh:
+#   docker compose -p hb-e2e -f docker-compose.yml -f docker-compose.e2e.yml up -d --build --wait
+x-e2e-env: &e2e-env
+  PUBLIC_WEB_URL: http://localhost:18080
+  PUBLIC_API_URL: http://localhost:18080
+  # the integrations spec runs its own mock CRM on a random port of the host (reached via host.docker.internal)
+  WEBHOOK_ALLOWED_URL_PREFIXES: http://mock-crm:4000/webhooks/,http://host.docker.internal:*/webhooks/
+  # a whole test run logs in many times from one address
+  RATE_LIMIT_STORE: memory
+  # fast retries so the dead-letter spec does not wait ~20 min (production defaults: 8 attempts, 10 s base)
+  WEBHOOK_MAX_ATTEMPTS: '3'
+  WEBHOOK_BACKOFF_BASE_MS: '4000'
+
+services:
+  postgres:
+    ports: !reset []
+  backend:
+    environment:
+      <<: *e2e-env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+  worker:
+    environment:
+      <<: *e2e-env
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+  mock-crm:
+    environment:
+      MOCK_CRM_ADMIN_PASSWORD: ''
+    ports: !override
+      - '127.0.0.1:14000:4000'
+  web:
+    ports: !override
+      - '127.0.0.1:18080:80'

@@ -1,5 +1,5 @@
 import { Button, Group, Paper, Stack, Text, ThemeIcon, Title } from '@mantine/core';
-import { IconCheck } from '@tabler/icons-react';
+import { IconCheck, IconMapPin } from '@tabler/icons-react';
 import { Link } from 'react-router-dom';
 import type { MyBookingDto } from '@hb/shared';
 import { formatDate, formatRub, formatTime } from '../../lib/format';
@@ -10,9 +10,11 @@ interface BookingSuccessProps {
   booking: MyBookingDto;
   cancelPolicyHours: number;
   onBookMore(): void;
+  /** Where the hall is («Вторая локация, ул. 1»), when known. */
+  location?: string | null;
 }
 
-export function BookingSuccess({ booking, cancelPolicyHours, onBookMore }: BookingSuccessProps) {
+export function BookingSuccess({ booking, cancelPolicyHours, onBookMore, location }: BookingSuccessProps) {
   const tz = booking.business.timezone;
   return (
     <Paper withBorder p="xl" maw={480} mx="auto" ta="center" data-testid="booking-success">
@@ -29,6 +31,12 @@ export function BookingSuccess({ booking, cancelPolicyHours, onBookMore }: Booki
             {capitalize(formatDate(booking.starts_at, tz))}, {formatTime(booking.starts_at, tz)}–
             {formatTime(booking.ends_at, tz)}
           </Text>
+          {location && (
+            <Group gap={4} justify="center" wrap="nowrap" c="dimmed" data-testid="success-location">
+              <IconMapPin size={14} style={{ flexShrink: 0 }} />
+              <Text size="sm">{location}</Text>
+            </Group>
+          )}
           <Text fw={700} size="lg">
             {formatRub(booking.total_price)}
           </Text>

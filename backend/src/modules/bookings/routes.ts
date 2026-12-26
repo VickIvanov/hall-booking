@@ -1,8 +1,8 @@
-import type { FastifyRequest } from 'fastify';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import {
   AdminCreateBookingBody,
   AdminUpdateBookingBody,
+  AdminUpdateBookingResponse,
   AvailabilityQuery,
   AvailabilityResponse,
   BookingDto,
@@ -26,22 +26,26 @@ import {
   SlugParams,
   UpdatePaymentStatusBody,
 } from '@hb/shared';
-import { getBusiness } from '../lib/business-guard';
-import { requireUser } from '../lib/auth';
-import { errors } from '../lib/errors';
-import { toBookingDto, toIso } from '../lib/mappers';
-import { withTx } from '../lib/tx';
-import { computeAvailability } from './bookings/availability';
+import { getBusiness } from '../../lib/business-guard';
+import { requireUser } from '../../lib/auth';
+import { sha256Hex } from '../../lib/crypto';
+import { errors } from '../../lib/errors';
+import { expectedVersion, withEtag } from '../../lib/http';
+import { withTx } from '../../lib/tx';
+import { loadBusinessBySlug } from '../businesses/lookup';
+import { computeAvailability } from './availability';
 import {
+  assertClientBookingQuota,
   canClientCancel,
   getMyBooking,
   listMyBookings,
-  loadBusinessBySlug,
   ownedBy,
   publicBusiness,
-} from './bookings/client';
-import { createSeries } from './bookings/series';
-import { cancelBooking, createBooking, setPaymentStatus, updateBooking } from './bookings/service';
+} from './client';
+import { toBookingDto } from './mappers';
+import { listBookings } from './queries';
+import { cancelSeries, createSeries, getSeries } from './series';
+import { cancelBooking, createBooking, setPaymentStatus, updateBookingDetailed } from './service';
 
 /**
  * Bookings (prefix /api/v1):
@@ -56,18 +60,6 @@ import { cancelBooking, createBooking, setPaymentStatus, updateBooking } from '.
  */
 
 const MAX_LIST_RANGE_MS = 93 * 24 * 3_600_000;
-
-/** Optimistic lock token: body.version wins, else `If-Match: "3"` / `W/"3"` / `3`. */
-function expectedVersion(req: FastifyRequest, bodyVersion: number | undefined): number | undefined {
-  if (bodyVersion !== undefined) return bodyVersion;
-  const header = req.headers['if-match'];
-  if (typeof header !== 'string' || header.trim() === '') return undefined;
-  const m = /^(?:W\/)?"?(\d+)"?$/.exec(header.trim());
-  if (!m) throw errors.badRequest('Некорректный заголовок If-Match: ожидается версия бронирования');
-  return Number(m[1]);
-}
-
-const etag = (version: number) => `"${version}"`;
 
 const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
   const admin = { preHandler: app.requireBusiness };
@@ -93,15 +85,12 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
       if (to <= from) throw errors.validation('Параметр to должен быть позже from');
       if (to.getTime() - from.getTime() > MAX_LIST_RANGE_MS)
         throw errors.validation('Слишком большой период (максимум 93 дня)');
-      let q = app.db
-        .selectFrom('bookings')
-        .selectAll()
-        .where('business_id', '=', business.id)
-        .where('starts_at', '<', to)
-        .where('ends_at', '>', from);
-      if (req.query.hall_id) q = q.where('hall_id', '=', req.query.hall_id);
-      if (!req.query.include_cancelled) q = q.where('status', '<>', 'cancelled');
-      const rows = await q.orderBy('starts_at').orderBy('id').execute();
+      const rows = await listBookings(app.db, business.id, {
+        from,
+        to,
+        hallId: req.query.hall_id,
+        includeCancelled: Boolean(req.query.include_cancelled),
+      });
       return { items: rows.map(toBookingDto) };
     },
   );
@@ -117,7 +106,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
         .where('business_id', '=', getBusiness(req).id)
         .executeTakeFirst();
       if (!row) throw errors.notFound('Бронирование не найдено');
-      reply.header('etag', etag(row.version));
+      withEtag(reply, row.version);
       return toBookingDto(row);
     },
   );
@@ -149,7 +138,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
           now: app.clock.now(),
         }),
       );
-      reply.header('etag', etag(row.version));
+      withEtag(reply, row.version);
       return reply.status(201).send(toBookingDto(row));
     },
   );
@@ -158,7 +147,12 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
     '/businesses/:bid/bookings/:id',
     {
       ...admin,
-      schema: { tags, params: IdParams, body: AdminUpdateBookingBody, response: { 200: BookingDto } },
+      schema: {
+        tags,
+        params: IdParams,
+        body: AdminUpdateBookingBody,
+        response: { 200: AdminUpdateBookingResponse },
+      },
     },
     async (req, reply) => {
       const business = getBusiness(req);
@@ -166,8 +160,8 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
       if (version === undefined)
         throw errors.badRequest('Укажите версию бронирования (поле version или заголовок If-Match)');
       const { hall_id, starts_at, ends_at, client_name, client_phone, comment, status } = req.body;
-      const row = await withTx(app.db, (trx) =>
-        updateBooking(trx, {
+      const { before, after: row } = await withTx(app.db, (trx) =>
+        updateBookingDetailed(trx, {
           business,
           bookingId: req.params.id,
           expectedVersion: version,
@@ -184,8 +178,17 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
           now: app.clock.now(),
         }),
       );
-      reply.header('etag', etag(row.version));
-      return toBookingDto(row);
+      withEtag(reply, row.version);
+      return {
+        ...toBookingDto(row),
+        ...(row.total_price !== before.total_price && {
+          price_change: {
+            previous_total: before.total_price,
+            new_total: row.total_price,
+            paid: before.payment_status === 'paid',
+          },
+        }),
+      };
     },
   );
 
@@ -208,7 +211,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
           now: app.clock.now(),
         }),
       );
-      reply.header('etag', etag(row.version));
+      withEtag(reply, row.version);
       return toBookingDto(row);
     },
   );
@@ -230,7 +233,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
           source: 'admin',
         }),
       );
-      reply.header('etag', etag(row.version));
+      withEtag(reply, row.version);
       return toBookingDto(row);
     },
   );
@@ -296,33 +299,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get(
     '/businesses/:bid/series/:id',
     { ...admin, schema: { tags, params: IdParams, response: { 200: SeriesDto } } },
-    async (req) => {
-      const business = getBusiness(req);
-      const series = await app.db
-        .selectFrom('booking_series')
-        .selectAll()
-        .where('id', '=', req.params.id)
-        .where('business_id', '=', business.id)
-        .executeTakeFirst();
-      if (!series) throw errors.notFound('Серия не найдена');
-      const bookings = await app.db
-        .selectFrom('bookings')
-        .selectAll()
-        .where('series_id', '=', series.id)
-        .where('business_id', '=', business.id)
-        .orderBy('starts_at')
-        .execute();
-      return {
-        id: series.id,
-        hall_id: series.hall_id,
-        client_name: series.client_name,
-        client_phone: series.client_phone,
-        rule: series.rule,
-        comment: series.comment,
-        created_at: toIso(series.created_at),
-        bookings: bookings.map(toBookingDto),
-      };
-    },
+    async (req) => getSeries(app.db, getBusiness(req), req.params.id),
   );
 
   app.post(
@@ -337,40 +314,14 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
       },
     },
     async (req) => {
-      const business = getBusiness(req);
-      const now = app.clock.now();
-      const cancelled = await withTx(app.db, async (trx) => {
-        const series = await trx
-          .selectFrom('booking_series')
-          .select('id')
-          .where('id', '=', req.params.id)
-          .where('business_id', '=', business.id)
-          .executeTakeFirst();
-        if (!series) throw errors.notFound('Серия не найдена');
-        const future = await trx
-          .selectFrom('bookings')
-          .select('id')
-          .where('series_id', '=', series.id)
-          .where('business_id', '=', business.id)
-          .where('status', '<>', 'cancelled')
-          .where('starts_at', '>', now)
-          .orderBy('starts_at')
-          .execute();
-        const out = [];
-        for (const { id } of future) {
-          out.push(
-            await cancelBooking(trx, {
-              business,
-              bookingId: id,
-              reason: req.body?.reason || null,
-              cancelledBy: 'admin',
-              source: 'admin',
-              now,
-            }),
-          );
-        }
-        return out;
-      });
+      const cancelled = await withTx(app.db, (trx) =>
+        cancelSeries(trx, {
+          business: getBusiness(req),
+          seriesId: req.params.id,
+          reason: req.body?.reason || null,
+          now: app.clock.now(),
+        }),
+      );
       return { cancelled: cancelled.map(toBookingDto) };
     },
   );
@@ -386,6 +337,7 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get(
     '/public/:slug/availability',
     {
+      config: { rateLimit: { max: 240, timeWindow: '1 minute' } },
       schema: {
         tags: ['public'],
         params: SlugParams,
@@ -407,7 +359,15 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
     '/public/:slug/bookings',
     {
       preHandler: app.requireAuth,
-      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+      // Per session (not only per address): one account cannot flood bookings from many IPs either.
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: '1 minute',
+          keyGenerator: (req: { ip: string; headers: { authorization?: string } }) =>
+            req.headers.authorization ? sha256Hex(req.headers.authorization) : req.ip,
+        },
+      },
       schema: {
         tags: ['public'],
         params: SlugParams,
@@ -432,6 +392,12 @@ const bookingRoutes: FastifyPluginAsyncZod = async (app) => {
             .where('name', 'is', null)
             .execute();
         }
+        await assertClientBookingQuota(trx, {
+          userId: user.id,
+          businessId: business.id,
+          now,
+          max: app.config.CLIENT_MAX_ACTIVE_BOOKINGS,
+        });
         const row = await createBooking(trx, {
           business,
           hallId: b.hall_id,

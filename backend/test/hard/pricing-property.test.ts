@@ -359,6 +359,8 @@ describe('API prices vs reference (random tariffs per time zone, stored price an
           method: 'POST',
           url: apiPaths.publicQuote(w.business.slug),
           payload: body,
+          // one simulated visitor per zone: stays inside the per-address public quote limit
+          remoteAddress: `192.0.2.${zi + 1}`,
         });
         expect(pub.statusCode, `${msg}: ${pub.body}`).toBe(200);
 

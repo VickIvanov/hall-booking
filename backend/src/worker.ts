@@ -3,10 +3,12 @@
  * Owner: integrations. Contract:
  *  - dispatch: undispatched outbox_events → one webhook_deliveries row per active endpoint subscribed to the type
  *    (UNIQUE(endpoint_id, event_id) makes it idempotent), set dispatched_at. Claim with FOR UPDATE SKIP LOCKED.
- *  - deliver: due deliveries (status pending|failed, next_attempt_at <= now) claimed with FOR UPDATE SKIP LOCKED;
- *    skip if an earlier (event_seq) delivery for the same endpoint+aggregate is not delivered/dead (ordering);
- *    POST signed JSON (see @hb/shared/webhook-signature), timeout WEBHOOK_TIMEOUT_MS; 2xx → delivered;
- *    else attempts++, backoff base·2^(attempts-1) with jitter, → dead after WEBHOOK_MAX_ATTEMPTS.
+ *  - deliver: due deliveries (status pending|failed, next_attempt_at <= now, not leased) claimed with FOR UPDATE
+ *    SKIP LOCKED and leased with a claim token (the attempt is counted at claim); skip if an earlier (event_seq)
+ *    delivery for the same endpoint+aggregate is not delivered/dead (ordering); SSRF check, POST signed JSON (see
+ *    @hb/shared/webhook-signature), timeout WEBHOOK_TIMEOUT_MS; 2xx → delivered; else backoff
+ *    base·2^(attempts-1) with jitter, → dead after WEBHOOK_MAX_ATTEMPTS. See integrations/delivery.ts.
+ *  - housekeeping: expired idempotency keys, retention of finished deliveries / outbox / inbound / OTP / sessions.
  */
 import { pathToFileURL } from 'node:url';
 import pino, { type Logger } from 'pino';
@@ -18,8 +20,10 @@ import {
   dispatchOutbox,
   LEASE_GRACE_MS,
   purgeExpiredIdempotencyKeys,
+  purgeOldRecords,
   type DeliveryDeps,
 } from './modules/integrations/delivery';
+import type { ResolveHost } from './lib/url-guard';
 
 export interface WorkerDeps {
   db: Db;
@@ -32,6 +36,10 @@ export interface WorkerDeps {
   random?: () => number;
   /** Deliveries attempted concurrently per tick. */
   batchSize?: number;
+  /** DNS for the send-time SSRF check (tests). */
+  resolveHost?: ResolveHost;
+  /** Purges / retention once a minute (default true; tests with a fake clock turn it off). */
+  housekeeping?: boolean;
 }
 
 export interface TickResult {
@@ -39,6 +47,8 @@ export interface TickResult {
   delivered: number;
   failed: number;
   dead: number;
+  /** Attempts whose lease was taken over meanwhile (outcome not recorded). */
+  lost: number;
 }
 
 export interface Worker {
@@ -62,11 +72,12 @@ export function createWorker(deps: WorkerDeps): Worker {
     fetch: deps.fetch ?? globalThis.fetch,
     now,
     random: deps.random,
+    resolveHost: deps.resolveHost,
   };
   let lastPurge = 0;
 
   async function tick(): Promise<TickResult> {
-    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0 };
+    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0, lost: 0 };
     // Drain the outbox (bounded) so fresh events are delivered in the same tick.
     for (let i = 0; i < 10; i += 1) {
       const n = await dispatchOutbox(deps.db, now());
@@ -78,13 +89,15 @@ export function createWorker(deps: WorkerDeps): Worker {
       now(),
       batchSize,
       deps.config.WEBHOOK_TIMEOUT_MS + LEASE_GRACE_MS,
+      deps.config.WEBHOOK_MAX_ATTEMPTS,
     );
     const outcomes = await Promise.all(claimed.map((d) => attemptDelivery(deliveryDeps, d)));
     for (const o of outcomes) result[o] += 1;
 
-    if (Date.now() - lastPurge > 60_000) {
+    if (deps.housekeeping !== false && Date.now() - lastPurge > 60_000) {
       lastPurge = Date.now();
       await purgeExpiredIdempotencyKeys(deps.db, now());
+      await purgeOldRecords(deps.db, now(), deps.config.RETENTION_DAYS);
     }
     return result;
   }

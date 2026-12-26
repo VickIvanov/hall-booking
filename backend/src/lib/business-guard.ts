@@ -34,9 +34,17 @@ export function getBusiness(request: FastifyRequest): Business {
   return request.business;
 }
 
-/** Throws 403 unless the member has one of the roles (e.g. owner-only actions). */
+/**
+ * Throws 403 unless the member has one of the roles. Roles: owner — everything; admin — day-to-day operations
+ * (calendar, bookings, halls, pricing) but not the business settings and integrations (webhook secrets, API keys).
+ */
 export function requireRole(request: FastifyRequest, roles: MemberRole[]): void {
   if (!request.memberRole || !roles.includes(request.memberRole)) throw errors.forbidden();
+}
+
+/** preHandler for owner-only routes; use after app.requireBusiness. */
+export async function ownerOnly(request: FastifyRequest): Promise<void> {
+  requireRole(request, ['owner']);
 }
 
 export const businessGuardPlugin = fp(async (app) => {

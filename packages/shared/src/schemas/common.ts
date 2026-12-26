@@ -23,6 +23,13 @@ export const Weekday = z.number().int().min(1).max(7);
 /** Money in integer kopecks (1 RUB = 100). */
 export const Money = z.number().int().nonnegative();
 
+/**
+ * Upper bound for an hourly rate / fixed discount entered by a user: 500 000 ₽ per hour. A booking lasts at most 24 h,
+ * so every computed total stays below the int4 range of the money columns (24 × 5·10⁷ = 1.2·10⁹ < 2³¹).
+ */
+export const MAX_PRICE_PER_HOUR = 50_000_000;
+export const PriceInput = Money.max(MAX_PRICE_PER_HOUR, 'Слишком большая сумма (максимум 500 000 ₽)');
+
 /** Percent 1..100. */
 export const Percent = z.number().int().min(1).max(100);
 

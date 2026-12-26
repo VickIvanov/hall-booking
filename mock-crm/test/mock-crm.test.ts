@@ -250,3 +250,44 @@ describe('mock CRM UI', () => {
     expect(res.body).toContain('/api/send-inbound');
   });
 });
+
+describe('mock CRM access control and configuration source', () => {
+  it('with an admin password, the UI and /api/* need Basic auth; the signed webhook receiver stays open', async () => {
+    const crm = await build({ adminPassword: 's3cret-pass' });
+    const basic = (pw: string) => ({
+      authorization: `Basic ${Buffer.from(`admin:${pw}`).toString('base64')}`,
+    });
+    for (const req of [
+      { method: 'GET' as const, url: '/' },
+      { method: 'GET' as const, url: '/api/state' },
+      { method: 'POST' as const, url: '/api/reset' },
+      { method: 'POST' as const, url: '/api/config', payload: { secret: 'whsec_attacker_123' } },
+      {
+        method: 'POST' as const,
+        url: '/api/send-inbound',
+        payload: { type: 'booking.cancelled', booking_id: BOOKING },
+      },
+    ]) {
+      const anon = await crm.inject(req);
+      expect(anon.statusCode, req.url).toBe(401);
+      expect(anon.headers['www-authenticate']).toMatch(/^Basic/);
+      expect((await crm.inject({ ...req, headers: basic('wrong') })).statusCode).toBe(401);
+    }
+    expect(crm.state.config.secret).toBe(SECRET);
+    expect(
+      (await crm.inject({ method: 'GET', url: '/api/state', headers: basic('s3cret-pass') })).statusCode,
+    ).toBe(200);
+    const hook = await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000aa')));
+    expect(hook.statusCode).toBe(200);
+    expect((await crm.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
+  });
+
+  it('picks up the secret / endpoint id from the link source on every request', async () => {
+    let link: { secret?: string; endpoint_id?: string } | null = null;
+    const crm = await build({ config: { secret: null, endpoint_id: null }, linkSource: async () => link });
+    expect((await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000b1')))).statusCode).toBe(401);
+    link = { secret: SECRET, endpoint_id: ENDPOINT };
+    expect((await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000b2')))).statusCode).toBe(200);
+    expect(crm.state.config.endpoint_id).toBe(ENDPOINT);
+  });
+});

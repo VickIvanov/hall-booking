@@ -15,7 +15,7 @@ import {
   overlaps,
   type Interval,
 } from './local-time';
-import { hourlyRateAt, loadPricingData, type PricingData } from './pricing';
+import { hourlyRateAt, loadPricingData, type PricingData } from '../pricing/engine';
 
 export interface AvailabilityOptions {
   business: Pick<Business, 'id' | 'timezone'>;

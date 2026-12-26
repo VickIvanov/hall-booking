@@ -22,13 +22,13 @@ import {
 } from '@hb/shared';
 import { sql } from 'kysely';
 import { z } from 'zod';
-import type { DbOrTrx } from '../db/index';
-import { getBusiness } from '../lib/business-guard';
-import { errors } from '../lib/errors';
-import { isPgError } from '../lib/pg-errors';
-import { loadBusinessBySlug } from './bookings/client';
-import { toDurationDiscountDto, toPriceRuleDto, toPromoCodeDto } from './pricing/mappers';
-import { quote } from './pricing/quote';
+import type { DbOrTrx } from '../../db/index';
+import { getBusiness } from '../../lib/business-guard';
+import { errors } from '../../lib/errors';
+import { isPgError } from '../../lib/pg-errors';
+import { loadBusinessBySlug } from '../businesses/lookup';
+import { toDurationDiscountDto, toPriceRuleDto, toPromoCodeDto } from './mappers';
+import { quote } from './quote';
 
 /**
  * Pricing (prefix /api/v1):
@@ -66,6 +66,21 @@ const invalid = (field: string, message: string, detail: string) =>
 function defined<T extends object>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
+
+/**
+ * Public quote: a generous budget for price previews, a tight one for quotes that try a promo code (the answer
+ * reveals whether a code exists, so codes must not be enumerable). Keyed by the client address (see TRUST_PROXY).
+ */
+const hasPromo = (req: { body: unknown }) =>
+  Boolean((req.body as { promo_code?: unknown } | undefined)?.promo_code);
+export const PUBLIC_QUOTE_MAX = 120;
+export const PUBLIC_PROMO_QUOTE_MAX = 20;
+const publicQuoteRateLimit = {
+  timeWindow: '1 minute',
+  hook: 'preHandler' as const,
+  keyGenerator: (req: { ip: string; body: unknown }) => `${req.ip}${hasPromo(req) ? '|promo' : ''}`,
+  max: (_req: unknown, key: string) => (key.endsWith('|promo') ? PUBLIC_PROMO_QUOTE_MAX : PUBLIC_QUOTE_MAX),
+};
 
 const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
   // ───────────── price rules ─────────────
@@ -440,7 +455,7 @@ const pricingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/public/:slug/quote',
     {
-      config: { rateLimit: { max: 300, timeWindow: '1 minute' } },
+      config: { rateLimit: publicQuoteRateLimit },
       schema: { tags: ['public'], params: SlugParams, body: QuoteBody, response: { 200: QuoteResponse } },
     },
     async (req) => {

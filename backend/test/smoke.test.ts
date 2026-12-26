@@ -3,9 +3,9 @@ import { sql } from 'kysely';
 import { apiPaths, OtpRequestBody } from '@hb/shared';
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import { createBusiness, createHall, createTestContext, createUser, type TestContext } from './helpers';
-import { emitEvent } from '../src/lib/outbox';
+import { emitEvent } from '../src/modules/bookings/events';
 import { withTx } from '../src/lib/tx';
-import { toBookingSnapshot } from '../src/lib/mappers';
+import { toBookingSnapshot } from '../src/modules/bookings/mappers';
 import { createWorker } from '../src/worker';
 import pino from 'pino';
 import Fastify from 'fastify';
@@ -181,6 +181,12 @@ describe('backend smoke', () => {
   it('worker ticks (outbox events without endpoints are just marked dispatched)', async () => {
     const worker = createWorker({ db: ctx.db, config: ctx.config, logger: pino({ level: 'silent' }) });
     await expect(worker.tick()).resolves.toMatchObject({ delivered: 0, failed: 0, dead: 0 });
-    await expect(worker.tick()).resolves.toEqual({ dispatched: 0, delivered: 0, failed: 0, dead: 0 });
+    await expect(worker.tick()).resolves.toEqual({
+      dispatched: 0,
+      delivered: 0,
+      failed: 0,
+      dead: 0,
+      lost: 0,
+    });
   });
 });

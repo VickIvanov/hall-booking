@@ -35,7 +35,7 @@ export function ApiKeysTab({ bid, tz }: { bid: string; tz: string }) {
   return (
     <Stack>
       <Group justify="space-between" align="flex-start">
-        <Text size="sm" c="dimmed" maw={680}>
+        <Text size="sm" c="dimmed" maw={680} style={{ overflowWrap: 'anywhere' }}>
           API-ключ даёт внешней системе доступ к REST API бронирований этого бизнеса (
           <code>/api/v1/external/bookings</code>): чтение, создание и изменение. Изменяющие запросы
           поддерживают заголовок <code>Idempotency-Key</code> — повтор запроса не создаст дубль. Документация:{' '}
@@ -56,50 +56,52 @@ export function ApiKeysTab({ bid, tz }: { bid: string; tz: string }) {
             description="Создайте ключ для интеграции с CRM."
           />
         ) : (
-          <Table striped verticalSpacing="xs" fz="sm">
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Название</Table.Th>
-                <Table.Th>Ключ</Table.Th>
-                <Table.Th>Создан</Table.Th>
-                <Table.Th>Последнее использование</Table.Th>
-                <Table.Th>Статус</Table.Th>
-                <Table.Th />
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {(keys.data ?? []).map((k) => (
-                <Table.Tr key={k.id} style={{ opacity: k.revoked_at ? 0.6 : 1 }}>
-                  <Table.Td>{k.name}</Table.Td>
-                  <Table.Td ff="monospace">{k.key_prefix}…</Table.Td>
-                  <Table.Td>{formatDateTime(k.created_at, tz)}</Table.Td>
-                  <Table.Td>{k.last_used_at ? formatDateTime(k.last_used_at, tz) : '—'}</Table.Td>
-                  <Table.Td>
-                    <Badge variant="light" color={k.revoked_at ? 'gray' : 'teal'} size="sm">
-                      {k.revoked_at ? 'Отозван' : 'Активен'}
-                    </Badge>
-                  </Table.Td>
-                  <Table.Td>
-                    {!k.revoked_at && (
-                      <ConfirmButton
-                        size="compact-xs"
-                        variant="subtle"
-                        color="red"
-                        title={`Отозвать ключ «${k.name}»?`}
-                        message="Запросы с этим ключом сразу начнут получать 401."
-                        confirmLabel="Отозвать"
-                        onConfirm={() =>
-                          m.revoke.mutate(k.id, { onSuccess: () => notifySuccess('Ключ отозван') })
-                        }
-                      >
-                        Отозвать
-                      </ConfirmButton>
-                    )}
-                  </Table.Td>
+          <Table.ScrollContainer minWidth={720} data-testid="api-keys-scroll">
+            <Table striped verticalSpacing="xs" fz="sm">
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Название</Table.Th>
+                  <Table.Th>Ключ</Table.Th>
+                  <Table.Th>Создан</Table.Th>
+                  <Table.Th>Последнее использование</Table.Th>
+                  <Table.Th>Статус</Table.Th>
+                  <Table.Th />
                 </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+              </Table.Thead>
+              <Table.Tbody>
+                {(keys.data ?? []).map((k) => (
+                  <Table.Tr key={k.id} style={{ opacity: k.revoked_at ? 0.6 : 1 }}>
+                    <Table.Td>{k.name}</Table.Td>
+                    <Table.Td ff="monospace">{k.key_prefix}…</Table.Td>
+                    <Table.Td>{formatDateTime(k.created_at, tz)}</Table.Td>
+                    <Table.Td>{k.last_used_at ? formatDateTime(k.last_used_at, tz) : '—'}</Table.Td>
+                    <Table.Td style={{ whiteSpace: 'nowrap' }}>
+                      <Badge variant="light" color={k.revoked_at ? 'gray' : 'teal'} size="sm">
+                        {k.revoked_at ? 'Отозван' : 'Активен'}
+                      </Badge>
+                    </Table.Td>
+                    <Table.Td style={{ whiteSpace: 'nowrap' }}>
+                      {!k.revoked_at && (
+                        <ConfirmButton
+                          size="compact-xs"
+                          variant="subtle"
+                          color="red"
+                          title={`Отозвать ключ «${k.name}»?`}
+                          message="Запросы с этим ключом сразу начнут получать 401."
+                          confirmLabel="Отозвать"
+                          onConfirm={() =>
+                            m.revoke.mutate(k.id, { onSuccess: () => notifySuccess('Ключ отозван') })
+                          }
+                        >
+                          Отозвать
+                        </ConfirmButton>
+                      )}
+                    </Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         )}
       </QueryState>
 

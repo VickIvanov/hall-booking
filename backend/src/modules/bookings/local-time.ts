@@ -103,6 +103,20 @@ export function containingOpenInterval(
   );
 }
 
+/**
+ * Origin of the hall's slot grid for an instant: the start of that local date's (merged) open interval containing
+ * it. Availability and the admin UI build slots per local date from exactly these interval starts, so validation
+ * must use the same origin — not the start of an interval merged across midnight (09:10–24:00 + 00:00–02:00 would
+ * otherwise shift every after-midnight slot by 10 minutes). Null when the instant is not inside open hours.
+ */
+export function slotGridOrigin(hours: readonly WorkingHoursLike[], at: Date, timezone: string): Date | null {
+  const date = DateTime.fromJSDate(at, { zone: timezone }).toISODate() as string;
+  const interval = mergeIntervals(openIntervalsForDate(hours, date, timezone)).find(
+    (i) => i.start.getTime() <= at.getTime() && at.getTime() < i.end.getTime(),
+  );
+  return interval?.start ?? null;
+}
+
 export function minutesBetween(start: Date, end: Date): number {
   return (end.getTime() - start.getTime()) / MINUTE;
 }

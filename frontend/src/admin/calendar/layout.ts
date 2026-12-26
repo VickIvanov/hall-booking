@@ -31,13 +31,29 @@ export function localMinutesToIso(date: string, minutes: number, tz: string): st
   return dayjs.tz(`${day} ${minutesToHm(rest)}`, 'YYYY-MM-DD HH:mm', tz).toISOString();
 }
 
-/** Open intervals of a hall on a local date (sorted). */
+/** Sorts and merges overlapping or touching ranges (09–12:15 + 12:15–18 → 09–18), like the server does. */
+export function mergeRanges(ranges: readonly MinuteRange[]): MinuteRange[] {
+  const sorted = [...ranges].filter((r) => r.end > r.start).sort((a, b) => a.start - b.start);
+  const out: MinuteRange[] = [];
+  for (const r of sorted) {
+    const last = out[out.length - 1];
+    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+    else out.push({ ...r });
+  }
+  return out;
+}
+
+/**
+ * Open intervals of a hall on a local date, merged: the server builds the slot grid from the start of the merged
+ * interval, so 09:00–12:15 + 12:15–18:00 with a 30-min step gives 12:00, 12:30 … (never 12:15).
+ */
 export function openRangesFor(hall: Pick<HallDto, 'working_hours'>, date: string): MinuteRange[] {
   const weekday = isoWeekdayOf(date);
-  return hall.working_hours
-    .filter((i) => i.weekday === weekday)
-    .map((i) => ({ start: hmToMinutes(i.opens_at), end: hmToMinutes(i.closes_at) }))
-    .sort((a, b) => a.start - b.start);
+  return mergeRanges(
+    hall.working_hours
+      .filter((i) => i.weekday === weekday)
+      .map((i) => ({ start: hmToMinutes(i.opens_at), end: hmToMinutes(i.closes_at) })),
+  );
 }
 
 /** Row granularity: the smallest hall slot step, clamped to 15..60 to keep the grid readable. */

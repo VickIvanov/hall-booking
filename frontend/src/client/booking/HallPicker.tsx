@@ -1,7 +1,8 @@
 import { Badge, Group, SimpleGrid, Stack, Text, UnstyledButton } from '@mantine/core';
-import { IconRuler2, IconUsers } from '@tabler/icons-react';
-import type { HallAvailability, PublicHallDto } from '@hb/shared';
+import { IconMapPin, IconRuler2, IconUsers } from '@tabler/icons-react';
+import type { HallAvailability, PublicBusinessDto, PublicHallDto } from '@hb/shared';
 import { formatRub } from '../../lib/format';
+import { locationLabel } from '../text';
 import { priceRange } from './slots';
 import classes from './booking.module.css';
 
@@ -11,13 +12,18 @@ interface HallPickerProps {
   availability: ReadonlyMap<string, HallAvailability> | undefined;
   value: string | null;
   onChange(hallId: string): void;
+  /** Business locations; with more than one, every card says where the hall is. */
+  locations?: PublicBusinessDto['locations'];
 }
 
-export function HallPicker({ halls, availability, value, onChange }: HallPickerProps) {
+export function HallPicker({ halls, availability, value, onChange, locations = [] }: HallPickerProps) {
+  const showLocation = locations.length > 1;
+  const locationOf = (hall: PublicHallDto) => locations.find((l) => l.id === hall.location_id);
   return (
     <SimpleGrid cols={{ base: 1, xs: 2 }} spacing="xs" role="radiogroup" aria-label="Зал">
       {halls.map((hall) => {
         const hallAvailability = availability?.get(hall.id);
+        const location = showLocation ? locationOf(hall) : undefined;
         return (
           <UnstyledButton
             key={hall.id}
@@ -28,12 +34,19 @@ export function HallPicker({ halls, availability, value, onChange }: HallPickerP
             onClick={() => onChange(hall.id)}
           >
             <Stack gap={4}>
-              <Group justify="space-between" wrap="nowrap" gap="xs">
-                <Text fw={600} lineClamp={1}>
+              {/* The name wraps instead of being clipped; badges never shrink (theme), so «Есть время» stays readable. */}
+              <Group justify="space-between" wrap="nowrap" gap="xs" align="flex-start">
+                <Text fw={600} style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                   {hall.name}
                 </Text>
                 <HallDayBadge availability={hallAvailability} />
               </Group>
+              {location && (
+                <Group gap={4} wrap="nowrap" c="dimmed" data-testid="hall-location">
+                  <IconMapPin size={14} style={{ flexShrink: 0 }} />
+                  <Text size="xs">{locationLabel(location)}</Text>
+                </Group>
+              )}
               <Group gap="sm" c="dimmed">
                 {hall.area_m2 != null && (
                   <Group gap={4} wrap="nowrap">

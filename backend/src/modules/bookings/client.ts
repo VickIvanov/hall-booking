@@ -6,19 +6,13 @@
 import type { MyBookingDto, PublicBusinessDto } from '@hb/shared';
 import { pgTimeToHm } from '@hb/shared';
 import type { ExpressionBuilder } from 'kysely';
-import type { DB, DbOrTrx } from '../../db/index';
+import type { DB, DbOrTrx, Trx } from '../../db/index';
 import type { Booking, Business } from '../../db/types';
 import type { AuthUser } from '../../types/fastify';
 import { errors } from '../../lib/errors';
 import { toIso } from '../../lib/mappers';
 
 const HOUR = 3_600_000;
-
-export async function loadBusinessBySlug(db: DbOrTrx, slug: string): Promise<Business> {
-  const business = await db.selectFrom('businesses').selectAll().where('slug', '=', slug).executeTakeFirst();
-  if (!business) throw errors.notFound('Бизнес не найден');
-  return business;
-}
 
 export async function publicBusiness(db: DbOrTrx, business: Business): Promise<PublicBusinessDto> {
   const [locations, halls] = await Promise.all([
@@ -175,4 +169,30 @@ export async function getMyBooking(
   const row = await myBookingsQuery(db, user).where('bookings.id', '=', id).executeTakeFirst();
   if (!row) throw errors.notFound('Бронирование не найдено');
   return toMyBookingDto(row, now);
+}
+
+/**
+ * Self-service flood guard: a client may hold at most `max` live future bookings per business (the business's
+ * admins are not limited). The user row is locked, so parallel requests of one client are counted correctly.
+ */
+export async function assertClientBookingQuota(
+  trx: Trx,
+  input: { userId: string; businessId: string; now: Date; max: number },
+): Promise<void> {
+  await trx.selectFrom('users').select('id').where('id', '=', input.userId).forUpdate().execute();
+  const { n } = await trx
+    .selectFrom('bookings')
+    .select((eb) => eb.fn.countAll<number>().as('n'))
+    .where('business_id', '=', input.businessId)
+    .where('client_user_id', '=', input.userId)
+    .where('status', '<>', 'cancelled')
+    .where('ends_at', '>', input.now)
+    .executeTakeFirstOrThrow();
+  if (n >= input.max) {
+    throw errors.unprocessable(
+      'BOOKING_LIMIT',
+      `Можно иметь не больше ${input.max} активных бронирований в одной студии`,
+      { max_active_bookings: input.max },
+    );
+  }
 }

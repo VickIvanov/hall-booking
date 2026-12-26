@@ -151,14 +151,95 @@ describe('OTP login', () => {
     }
   });
 
-  it(`caps issued codes per phone (${OTP_MAX_REQUESTS} per window)`, async () => {
+  it(`caps unused codes per phone + client (${OTP_MAX_REQUESTS} per window) and says how long to wait`, async () => {
     const phone = uniquePhone();
     for (let i = 0; i < OTP_MAX_REQUESTS; i += 1) expect((await requestOtp(phone)).statusCode).toBe(200);
     const res = await requestOtp(phone);
     expect(res.statusCode).toBe(429);
     expect(res.json().error.code).toBe('RATE_LIMITED');
+    expect(res.json().error.message).toMatch(/Повторите через \d+ мин/);
+    const wait = res.json().error.details.retry_after_sec;
+    expect(wait).toBeGreaterThan(0);
+    expect(wait).toBeLessThanOrEqual(600);
+    expect(res.headers['retry-after']).toBe(String(wait));
     // other phones are unaffected
     expect((await requestOtp(uniquePhone())).statusCode).toBe(200);
+  });
+
+  it('repeated successful logins never lock an account (used codes do not count against the cap)', async () => {
+    const phone = uniquePhone();
+    for (let i = 0; i < OTP_MAX_REQUESTS + 3; i += 1) await login(phone);
+  });
+
+  it('an anonymous attacker cannot lock the owner out of their phone', async () => {
+    const phone = uniquePhone();
+    const attacker = { remoteAddress: '198.51.100.66' };
+    const owner = { remoteAddress: '192.0.2.10' };
+    const req = (from: object) =>
+      ctx.app.inject({ method: 'POST', url: apiPaths.otpRequest, payload: { phone }, ...from });
+    const verify = (from: object, code: string) =>
+      ctx.app.inject({ method: 'POST', url: apiPaths.otpVerify, payload: { phone, code }, ...from });
+    // The attacker exhausts every budget reachable from their address: codes, wrong guesses.
+    for (let round = 0; round < 2; round += 1) {
+      for (let i = 0; i < OTP_MAX_REQUESTS + 1; i += 1) await req(attacker);
+      for (let i = 0; i < 6; i += 1) await verify(attacker, '9999');
+    }
+    expect((await req(attacker)).statusCode).toBe(429);
+    expect((await verify(attacker, '0000')).statusCode).toBe(429);
+    // The owner, from their own address, still gets a code and logs in.
+    expect((await req(owner)).statusCode).toBe(200);
+    const ok = await verify(owner, '0000');
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json().token).toBeTruthy();
+  });
+
+  it('a spoofed X-Forwarded-For does not reset per-IP limits (TRUST_PROXY=false: the header is ignored)', async () => {
+    const phone = uniquePhone();
+    const codes: number[] = [];
+    for (let i = 0; i < 13; i += 1) {
+      const r = await ctx.app.inject({
+        method: 'POST',
+        url: apiPaths.otpVerify,
+        payload: { phone, code: '0000' },
+        headers: { 'x-forwarded-for': `1.2.3.${i}` },
+      });
+      codes.push(r.statusCode);
+    }
+    expect(codes.slice(-3)).toEqual([429, 429, 429]);
+  });
+
+  it('behind one trusted proxy (TRUST_PROXY=1) only the address the proxy saw counts, not client-supplied entries', async () => {
+    const { buildApp } = await import('../src/app');
+    const proxied = await buildApp({
+      config: { ...ctx.config, TRUST_PROXY: '1' },
+      db: ctx.db,
+      clock: ctx.clock,
+    });
+    try {
+      const phone = uniquePhone();
+      const codes: number[] = [];
+      for (let i = 0; i < 13; i += 1) {
+        const r = await proxied.inject({
+          method: 'POST',
+          url: apiPaths.otpVerify,
+          payload: { phone, code: '0000' },
+          // the client sent "1.2.3.i"; nginx appended the peer it actually saw
+          headers: { 'x-forwarded-for': `1.2.3.${i}, 203.0.113.9` },
+        });
+        codes.push(r.statusCode);
+      }
+      expect(codes.slice(-3)).toEqual([429, 429, 429]);
+      // A different real client (as seen by the proxy) has its own bucket.
+      const other = await proxied.inject({
+        method: 'POST',
+        url: apiPaths.otpVerify,
+        payload: { phone, code: '0000' },
+        headers: { 'x-forwarded-for': '203.0.113.10' },
+      });
+      expect(other.statusCode).toBe(401);
+    } finally {
+      await proxied.close();
+    }
   });
 
   it('route rate limit on verify (per IP + phone) → 429 RATE_LIMITED', async () => {

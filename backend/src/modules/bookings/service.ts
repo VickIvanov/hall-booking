@@ -22,10 +22,10 @@ import type {
   WorkingHoursRow,
 } from '../../db/types';
 import { errors } from '../../lib/errors';
-import { toBookingSnapshot } from '../../lib/mappers';
-import { emitEvent } from '../../lib/outbox';
-import { findValidPromo, loadPricingData, priceFor, redeemPromo, toPricingPromo } from './pricing';
-import { assertSlot, loadHall } from './validation';
+import { toBookingSnapshot } from './mappers';
+import { emitEvent } from './events';
+import { findValidPromo, loadPricingData, priceFor, redeemPromo, toPricingPromo } from '../pricing/engine';
+import { assertSlot, loadHallWithHours } from './validation';
 
 type BusinessRef = Pick<Business, 'id' | 'timezone'>;
 
@@ -54,7 +54,7 @@ export interface CreateBookingInput {
 /** Validates, prices (server-side), inserts and emits booking.created. Overlap → 23P01 → 409 SLOT_TAKEN. */
 export async function createBooking(trx: Trx, input: CreateBookingInput): Promise<Booking> {
   const { business, start, end, now } = input;
-  const { hall, hours } = input.preloaded ?? (await loadHall(trx, business.id, input.hallId));
+  const { hall, hours } = input.preloaded ?? (await loadHallWithHours(trx, business.id, input.hallId));
   await lockHalls(trx, [hall.id]);
   assertSlot({ timezone: business.timezone, hall, hours, start, end, now });
 
@@ -181,12 +181,26 @@ export function snapshotDiff(before: Booking, after: Booking): Partial<BookingSn
   return previous as Partial<BookingSnapshot>;
 }
 
-/** Writes the change with version+1 and emits the event. No-op (no write, no event) when nothing changes. */
+/** Gives a promo code use back when its booking is cancelled (a cancelled booking must not burn a single-use code). */
+async function releasePromo(trx: Trx, booking: Booking): Promise<void> {
+  if (!booking.promo_code_id) return;
+  await trx
+    .updateTable('promo_codes')
+    .set((eb) => ({ used_count: sql<number>`greatest(${eb.ref('used_count')} - 1, 0)` }))
+    .where('id', '=', booking.promo_code_id)
+    .where('business_id', '=', booking.business_id)
+    .execute();
+}
+
+/**
+ * Writes the whole change with version+1 and emits exactly ONE event for it: booking.cancelled when this change
+ * cancels the booking, booking.updated (with the previous values of every changed field) otherwise.
+ * No-op (no write, no event) when nothing changes.
+ */
 async function applyChange(
   trx: Trx,
   before: Booking,
   set: BookingUpdate,
-  type: WebhookEventType,
   source: EventSource,
 ): Promise<Booking> {
   const candidate = { ...before, ...set } as Booking;
@@ -198,9 +212,17 @@ async function applyChange(
     .where('business_id', '=', before.business_id)
     .returningAll()
     .executeTakeFirstOrThrow();
+  const cancelled = before.status !== 'cancelled' && after.status === 'cancelled';
+  if (cancelled) await releasePromo(trx, before);
+  const type: WebhookEventType = cancelled ? 'booking.cancelled' : 'booking.updated';
   const previous = snapshotDiff(before, after);
   await emitEvent(trx, before.business_id, type, { booking: toBookingSnapshot(after), previous }, source);
   return after;
+}
+
+export interface CancelIntent {
+  reason?: string | null;
+  cancelledBy: CancelledByDb;
 }
 
 export interface UpdateBookingInput {
@@ -215,23 +237,37 @@ export interface UpdateBookingInput {
     client_phone?: string;
     comment?: string | null;
     status?: Exclude<BookingStatus, 'cancelled'>;
+    payment_status?: PaymentStatus;
+    external_ref?: string | null;
+    /** Cancel as part of the same change (PATCH describing the desired state). Already cancelled → no-op. */
+    cancel?: CancelIntent;
   };
   source: EventSource;
   now: Date;
 }
 
 /**
- * Move (hall / time) and/or edit. Giving only starts_at keeps the duration. A move re-validates the slot and
- * re-prices it (the booking's promo is kept as already redeemed).
+ * Move (hall / time), edit, status, payment status, external_ref and/or cancel — applied as ONE change: one version
+ * bump and one outbox event, so consumers never see intermediate states. Giving only starts_at keeps the duration.
+ * A move re-validates the slot and re-prices it (the booking's promo is kept as already redeemed).
+ * Edits of a cancelled booking → 409 INVALID_TRANSITION; payment status and external_ref stay editable (refunds,
+ * CRM linking).
  */
 export async function updateBooking(trx: Trx, input: UpdateBookingInput): Promise<Booking> {
+  return (await updateBookingDetailed(trx, input)).after;
+}
+
+/** updateBooking that also returns the locked state before the change (e.g. to report a price change). */
+export async function updateBookingDetailed(
+  trx: Trx,
+  input: UpdateBookingInput,
+): Promise<{ before: Booking; after: Booking }> {
   const { business, patch, now } = input;
   const before = await lockBooking(trx, business.id, input.bookingId, {
     hallLock: true,
     targetHallId: patch.hall_id,
   });
   assertVersion(before, input.expectedVersion);
-  assertNotCancelled(before);
 
   const set: BookingUpdate = {};
   const hallId = patch.hall_id ?? before.hall_id;
@@ -246,9 +282,25 @@ export async function updateBooking(trx: Trx, input: UpdateBookingInput): Promis
     hallId !== before.hall_id ||
     start.getTime() !== before.starts_at.getTime() ||
     end.getTime() !== before.ends_at.getTime();
+  const edits =
+    moved ||
+    (patch.client_name !== undefined && patch.client_name !== before.client_name) ||
+    (patch.client_phone !== undefined && patch.client_phone !== before.client_phone) ||
+    (patch.comment !== undefined && patch.comment !== before.comment) ||
+    (patch.status !== undefined && patch.status !== before.status);
+  if (edits) assertNotCancelled(before);
+
   if (moved) {
-    const { hall, hours } = await loadHall(trx, business.id, hallId);
-    assertSlot({ timezone: business.timezone, hall, hours, start, end, now });
+    const { hall, hours } = await loadHallWithHours(trx, business.id, hallId);
+    assertSlot({
+      timezone: business.timezone,
+      hall,
+      hours,
+      start,
+      end,
+      now,
+      current: { start: before.starts_at, end: before.ends_at },
+    });
     const pricing = await loadPricingData(trx, business.id);
     const promo = before.promo_code_id
       ? await trx
@@ -278,7 +330,21 @@ export async function updateBooking(trx: Trx, input: UpdateBookingInput): Promis
   if (patch.client_phone !== undefined) set.client_phone = patch.client_phone;
   if (patch.comment !== undefined) set.comment = patch.comment;
   if (patch.status !== undefined) set.status = patch.status;
-  return applyChange(trx, before, set, 'booking.updated', input.source);
+  if (patch.payment_status !== undefined) set.payment_status = patch.payment_status;
+  if (patch.external_ref !== undefined) set.external_ref = patch.external_ref;
+  if (patch.cancel && before.status !== 'cancelled') {
+    Object.assign(set, cancellation(patch.cancel, now));
+  }
+  return { before, after: await applyChange(trx, before, set, input.source) };
+}
+
+function cancellation(intent: CancelIntent, now: Date): BookingUpdate {
+  return {
+    status: 'cancelled',
+    cancelled_at: now,
+    cancel_reason: intent.reason ?? null,
+    cancelled_by: intent.cancelledBy,
+  };
 }
 
 export interface CancelBookingInput {
@@ -301,13 +367,7 @@ export async function cancelBooking(trx: Trx, input: CancelBookingInput): Promis
   return applyChange(
     trx,
     before,
-    {
-      status: 'cancelled',
-      cancelled_at: input.now,
-      cancel_reason: input.reason ?? null,
-      cancelled_by: input.cancelledBy,
-    },
-    'booking.cancelled',
+    cancellation({ reason: input.reason, cancelledBy: input.cancelledBy }, input.now),
     input.source,
   );
 }
@@ -324,40 +384,5 @@ export interface PaymentStatusInput {
 export async function setPaymentStatus(trx: Trx, input: PaymentStatusInput): Promise<Booking> {
   const before = await lockBooking(trx, input.business.id, input.bookingId, { hallLock: true });
   assertVersion(before, input.expectedVersion);
-  return applyChange(trx, before, { payment_status: input.paymentStatus }, 'booking.updated', input.source);
-}
-
-export interface ChangeStatusInput {
-  business: BusinessRef;
-  bookingId: string;
-  expectedVersion?: number | null;
-  status: BookingStatus;
-  reason?: string | null;
-  cancelledBy?: CancelledByDb;
-  source: EventSource;
-  now: Date;
-}
-
-/**
- * Status transition for integrations (inbound "booking.status_changed"): pending ⇄ confirmed, any live → cancelled.
- * Cancelled is terminal → 409 INVALID_TRANSITION. Same status → no-op.
- */
-export async function changeBookingStatus(trx: Trx, input: ChangeStatusInput): Promise<Booking> {
-  const before = await lockBooking(trx, input.business.id, input.bookingId, {
-    hallLock: input.status !== 'cancelled',
-  });
-  assertVersion(before, input.expectedVersion);
-  assertNotCancelled(before);
-  if (input.status === 'cancelled') {
-    return cancelBooking(trx, {
-      business: input.business,
-      bookingId: before.id,
-      reason: input.reason ?? null,
-      cancelledBy: input.cancelledBy ?? 'system',
-      source: input.source,
-      now: input.now,
-      locked: before,
-    });
-  }
-  return applyChange(trx, before, { status: input.status }, 'booking.updated', input.source);
+  return applyChange(trx, before, { payment_status: input.paymentStatus }, input.source);
 }

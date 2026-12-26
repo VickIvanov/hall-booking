@@ -90,6 +90,47 @@ describe('computeSlotOptions', () => {
   });
 });
 
+describe('computeSlotOptions with touching working-hour intervals', () => {
+  // Server merges 09:00–12:15 + 12:15–18:00 into 09:00–18:00 and builds the 30-min grid from 09:00.
+  const split = hall({
+    slot_step_min: 30,
+    min_duration_min: 60,
+    working_hours: [
+      { weekday: 1, opens_at: '12:15', closes_at: '18:00' },
+      { weekday: 1, opens_at: '09:00', closes_at: '12:15' },
+    ],
+  });
+
+  it('offers start times on the merged grid only (no 12:15, 12:45 …)', () => {
+    const r = computeSlotOptions({
+      halls: [split],
+      value: { hallId: HALL_A, date: FUTURE, start: 12 * 60 + 15, duration: null },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    expect(r.open).toEqual([{ start: 540, end: 1080 }]);
+    expect(r.starts).toContain(12 * 60);
+    expect(r.starts).toContain(12 * 60 + 30);
+    expect(r.starts).not.toContain(12 * 60 + 15);
+    expect(r.starts.every((s) => (s - 540) % 30 === 0)).toBe(true);
+    expect(r.problem).toBe('Это время недоступно (занято, закрыто или уже прошло)');
+  });
+
+  it('durations continue across the touching boundary', () => {
+    const r = computeSlotOptions({
+      halls: [split],
+      value: { hallId: HALL_A, date: FUTURE, start: 11 * 60, duration: null },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    // 11:00 → up to 18:00 = 7 h; before the fix the 09:00–12:15 interval capped it at 1 h
+    expect(r.durations.at(-1)).toBe(7 * 60);
+    expect(r.problem).toBeNull();
+  });
+});
+
 describe('nowMinutesFor', () => {
   it('is null for future dates, Infinity for past, local minutes for today', () => {
     const t = new Date();

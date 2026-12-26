@@ -235,6 +235,65 @@ describe('BusinessPage /b/:slug', () => {
     });
   });
 
+  it('several locations: every hall card says where it is, and so does the success screen', async () => {
+    const LOC1 = '44444444-4444-4444-8444-444444444444';
+    const LOC2 = '77777777-7777-4777-8777-777777777777';
+    const base = business();
+    const twoLocations = business({
+      locations: [
+        { id: LOC1, name: 'Основная', address: 'ул. Тестовая, 1' },
+        { id: LOC2, name: 'Вторая локация', address: 'ул. 1' },
+      ],
+      halls: base.halls.map((h) => (h.id === HALL2_ID ? { ...h, location_id: LOC2 } : h)),
+    });
+    setToken('tkn');
+    mockApi(
+      baseRoutes().map((r) =>
+        r.path === apiPaths.publicBusiness(SLUG) ? { ...r, handler: () => json(twoLocations) } : r,
+      ),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    const halls = await screen.findByRole('radiogroup', { name: 'Зал' });
+    const big = within(halls).getByRole('radio', { name: /Большой зал/ });
+    const small = within(halls).getByRole('radio', { name: /Малый зал/ });
+    expect(within(big).getByTestId('hall-location')).toHaveTextContent('Основная, ул. Тестовая, 1');
+    expect(within(small).getByTestId('hall-location')).toHaveTextContent('Вторая локация, ул. 1');
+
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    await user.click(await within(drawer).findByRole('button', { name: /Забронировать/ }));
+    expect(await screen.findByTestId('success-location')).toHaveTextContent('Основная, ул. Тестовая, 1');
+  });
+
+  it('one location: hall cards do not repeat the address; long names are not clipped', async () => {
+    const long = 'Студия звукозаписи с панорамными окнами';
+    const base = business();
+    mockApi(
+      baseRoutes().map((r) =>
+        r.path === apiPaths.publicBusiness(SLUG)
+          ? {
+              ...r,
+              handler: () =>
+                json({
+                  ...base,
+                  halls: base.halls.map((h) => (h.id === HALL_ID ? { ...h, name: long } : h)),
+                }),
+            }
+          : r,
+      ),
+    );
+    renderPage();
+    const halls = await screen.findByRole('radiogroup', { name: 'Зал' });
+    expect(within(halls).queryByTestId('hall-location')).not.toBeInTheDocument();
+    const name = within(halls).getByText(long);
+    expect(name).not.toHaveAttribute('data-line-clamp');
+    expect(name.className).not.toMatch(/truncate|lineClamp/i);
+    const badge = await within(halls).findByText('Есть время');
+    expect((badge.closest('.mantine-Badge-root') as HTMLElement).style.flexShrink).toBe('0');
+  });
+
   it('invalid promo code shows the server message and keeps the price', async () => {
     setToken('tkn');
     mockApi(baseRoutes());

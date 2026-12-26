@@ -54,16 +54,7 @@ function readKey(req: FastifyRequest): string | null {
 }
 
 function errorResponse(err: AppError): HandlerResult {
-  return {
-    status: err.statusCode,
-    body: {
-      error: {
-        code: err.code,
-        message: err.message,
-        ...(err.details !== undefined && { details: err.details }),
-      },
-    },
-  };
+  return { status: err.statusCode, body: err.toBody() };
 }
 
 /**

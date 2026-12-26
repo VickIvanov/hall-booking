@@ -1,10 +1,10 @@
 import { useState } from 'react';
-import { Badge, Code, Modal, ScrollArea, Stack, Table, Text } from '@mantine/core';
+import { Badge, Code, Modal, ScrollArea, Stack, Table, Text, Tooltip } from '@mantine/core';
 import type { InboundEventDto } from '@hb/shared';
 import { formatDateTime } from '../../lib/format';
 import { useEndpoints, useInboundEvents } from '../api/integrations';
 import { EmptyState, QueryState } from '../components/QueryState';
-import { shortId } from './labels';
+import { inboundResultReason, inboundTypeLabel, shortId } from './labels';
 
 function resultBadge(status: number) {
   if (status < 300) return { color: 'teal', label: `${status} OK` };
@@ -49,6 +49,7 @@ export function InboundTab({ bid, tz }: { bid: string; tz: string }) {
               <Table.Tbody>
                 {(events.data ?? []).map((e) => {
                   const r = resultBadge(e.result_status);
+                  const reason = inboundResultReason(e.result_status, e.result_body);
                   return (
                     <Table.Tr key={e.id} style={{ cursor: 'pointer' }} onClick={() => setDetail(e)}>
                       <Table.Td>{formatDateTime(e.received_at, tz)}</Table.Td>
@@ -57,13 +58,22 @@ export function InboundTab({ bid, tz }: { bid: string; tz: string }) {
                           {e.event_id}
                         </Text>
                       </Table.Td>
-                      <Table.Td>{e.type}</Table.Td>
+                      <Table.Td title={e.type}>{inboundTypeLabel(e.type)}</Table.Td>
                       <Table.Td ff="monospace">{e.booking_id ? shortId(e.booking_id) : '—'}</Table.Td>
                       <Table.Td>{endpointName(e.endpoint_id)}</Table.Td>
                       <Table.Td>
-                        <Badge variant="light" color={r.color} size="sm">
-                          {r.label}
-                        </Badge>
+                        <Stack gap={2} align="flex-start">
+                          <Tooltip label={reason} disabled={!reason} multiline maw={320}>
+                            <Badge variant="light" color={r.color} size="sm">
+                              {r.label}
+                            </Badge>
+                          </Tooltip>
+                          {reason && (
+                            <Text size="xs" c="dimmed" maw={260} data-testid="inbound-reason">
+                              {reason}
+                            </Text>
+                          )}
+                        </Stack>
                       </Table.Td>
                     </Table.Tr>
                   );
@@ -82,6 +92,14 @@ export function InboundTab({ bid, tz }: { bid: string; tz: string }) {
       >
         {detail && (
           <Stack gap="sm">
+            <Text size="sm">
+              Тип: <b>{inboundTypeLabel(detail.type)}</b> <Code>{detail.type}</Code>
+            </Text>
+            {inboundResultReason(detail.result_status, detail.result_body) && (
+              <Text size="sm" c="orange">
+                {inboundResultReason(detail.result_status, detail.result_body)}
+              </Text>
+            )}
             <Text size="sm" fw={500}>
               Запрос
             </Text>

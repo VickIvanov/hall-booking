@@ -11,8 +11,11 @@ import { DateTime } from 'luxon';
 import { type Config, loadConfig } from '../src/config';
 import { createDb, type Trx } from '../src/db/index';
 import { withTx } from '../src/lib/tx';
+import type { Db } from '../src/db/index';
+import { containingOpenInterval } from '../src/modules/bookings/local-time';
 import { createBooking } from '../src/modules/bookings/service';
-import { ensureMockCrmEndpoint } from '../src/modules/integrations/demo';
+import { ensureMockCrmEndpoint, writeMockCrmLink } from '../src/modules/integrations/demo';
+import { loadPricingData, priceFor } from '../src/modules/pricing/engine';
 
 const DEMO_SLUG = 'ipanema-demo';
 const DEMO_OWNER_PHONE = '+79990000000';
@@ -186,7 +189,7 @@ async function seedBusiness(trx: Trx, config: Config): Promise<string> {
     .execute();
 
   // Endpoint first, so the demo bookings below are delivered to the mock CRM by the worker.
-  await ensureMockCrmEndpoint(trx, config, business.id);
+  await linkMockCrm(trx, config, business.id);
 
   const now = new Date();
   const at = (dayOffset: number, hhmm: string) => {
@@ -231,6 +234,91 @@ async function seedBusiness(trx: Trx, config: Config): Promise<string> {
   return business.id;
 }
 
+async function linkMockCrm(trx: Trx | Db, config: Config, businessId: string): Promise<void> {
+  const link = await ensureMockCrmEndpoint(trx, config, businessId);
+  if (config.MOCK_CRM_SHARED_FILE) await writeMockCrmLink(config.MOCK_CRM_SHARED_FILE, link);
+}
+
+/**
+ * Past bookings for the last three weeks plus today (paid / unpaid / a few cancelled), so analytics and today's
+ * calendar are not empty on first view. Inserted directly — they are history: the API refuses past times and
+ * history must not be pushed to the CRM as new events. Skipped when the business already has past bookings.
+ */
+async function seedHistory(trx: Trx, businessId: string): Promise<number> {
+  const startOfToday = DateTime.now().setZone(TZ).startOf('day');
+  const past = await trx
+    .selectFrom('bookings')
+    .select('id')
+    .where('business_id', '=', businessId)
+    .where('starts_at', '<', startOfToday.toJSDate())
+    .executeTakeFirst();
+  if (past) return 0;
+  const halls = await trx
+    .selectFrom('halls')
+    .selectAll()
+    .where('business_id', '=', businessId)
+    .orderBy('sort_order')
+    .execute();
+  const pricing = await loadPricingData(trx, businessId);
+  const workingHours = await trx
+    .selectFrom('hall_working_hours')
+    .selectAll()
+    .where(
+      'hall_id',
+      'in',
+      halls.map((h) => h.id),
+    )
+    .execute();
+  // [start, duration h] per hall; rotated per day so the week looks lived-in.
+  const pattern: [string, number][] = [
+    ['09:00', 2],
+    ['12:00', 1],
+    ['18:00', 2],
+    ['20:30', 1.5],
+  ];
+  let n = 0;
+  for (let day = -21; day <= 0; day += 1) {
+    const date = startOfToday.plus({ days: day });
+    for (const [hi, hall] of halls.entries()) {
+      for (const [pi, [hm, hours]] of pattern.entries()) {
+        const k = (day + 30) * 7 + hi * 3 + pi;
+        if (k % 3 === 0) continue; // skip a third of the slots
+        const [h, m] = hm.split(':').map(Number) as [number, number];
+        const start = date.set({ hour: h, minute: m });
+        const end = start.plus({ minutes: hours * 60 });
+        const hallHours = workingHours.filter((x) => x.hall_id === hall.id);
+        if (!containingOpenInterval(hallHours, start.toJSDate(), end.toJSDate(), TZ)) continue;
+        const cancelled = k % 11 === 0;
+        const breakdown = priceFor(TZ, hall, start.toJSDate(), end.toJSDate(), pricing, null);
+        await trx
+          .insertInto('bookings')
+          .values({
+            business_id: businessId,
+            hall_id: hall.id,
+            client_name: `Клиент ${(k % 17) + 1} (история)`,
+            client_phone: `+7999100${String(k % 10000).padStart(4, '0')}`,
+            starts_at: start.toJSDate(),
+            ends_at: end.toJSDate(),
+            status: cancelled ? 'cancelled' : 'confirmed',
+            payment_status: cancelled ? 'unpaid' : k % 4 === 0 ? 'unpaid' : 'paid',
+            total_price: breakdown.total,
+            price_breakdown: breakdown,
+            source: k % 5 === 0 ? 'client' : 'admin',
+            cancelled_at: cancelled ? start.minus({ days: 1 }).toJSDate() : null,
+            cancelled_by: cancelled ? 'client' : null,
+            created_at: start.minus({ days: 3 }).toJSDate(),
+          })
+          // DO NOTHING also covers the exclusion constraint: never collide with bookings the demo already has.
+          .onConflict((oc) => oc.doNothing())
+          .returning('id')
+          .execute()
+          .then((rows) => (n += rows.length));
+      }
+    }
+  }
+  return n;
+}
+
 const config = loadConfig();
 const db = createDb(config.DATABASE_URL, { max: 2 });
 try {
@@ -240,7 +328,7 @@ try {
     .where('slug', '=', DEMO_SLUG)
     .executeTakeFirst();
   if (existing) {
-    await ensureMockCrmEndpoint(db, config, existing.id);
+    await linkMockCrm(db, config, existing.id);
     console.log('[seed] demo business already present');
   } else {
     await withTx(db, (trx) => seedBusiness(trx, config));
@@ -248,6 +336,12 @@ try {
       `[seed] demo business created: /b/${DEMO_SLUG}; admin login ${DEMO_OWNER_PHONE}, code ${config.OTP_TEST_CODE}`,
     );
   }
+  const id =
+    existing?.id ??
+    (await db.selectFrom('businesses').select('id').where('slug', '=', DEMO_SLUG).executeTakeFirstOrThrow())
+      .id;
+  const added = await withTx(db, (trx) => seedHistory(trx, id));
+  if (added) console.log(`[seed] ${added} past bookings added for analytics`);
 } finally {
   await db.destroy();
 }

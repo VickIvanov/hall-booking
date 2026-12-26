@@ -1,5 +1,6 @@
 /**
- * Kysely table types — hand-written to mirror migrations/*.sql exactly. Update together with migrations.
+ * Kysely table types — hand-written to mirror migrations/*.sql exactly. Update together with migrations:
+ * test/db-types.test.ts compares every table/column here with information_schema of the migrated database.
  * Notes: timestamptz → Date; time → string "HH:MM:SS"; jsonb → unknown/typed; int8 → number (parser set in db/index.ts);
  * smallint[] / text[] → arrays.
  */
@@ -28,6 +29,20 @@ export interface OtpChallengesTable {
   expires_at: Timestamp;
   consumed_at: Timestamp | null;
   created_at: CreatedAt;
+  requested_ip: string | null;
+}
+
+export interface OtpFailuresTable {
+  id: Generated<string>;
+  phone: string;
+  ip: string;
+  created_at: CreatedAt;
+}
+
+export interface RateLimitsTable {
+  key: string;
+  count: number;
+  reset_at: Timestamp;
 }
 
 export interface SessionsTable {
@@ -36,7 +51,6 @@ export interface SessionsTable {
   token_hash: string;
   created_at: CreatedAt;
   expires_at: Timestamp;
-  last_used_at: Timestamp | null;
   revoked_at: Timestamp | null;
 }
 
@@ -232,6 +246,11 @@ export interface WebhookDeliveriesTable {
   delivered_at: Timestamp | null;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
+  /** Current claim (lease) token; only its holder may record the attempt's outcome. */
+  claim_id: string | null;
+  locked_until: Timestamp | null;
+  /** Re-sent by a manual retry (X-Webhook-Replay: 1). */
+  replay: Generated<boolean>;
 }
 
 export interface InboundEventsTable {
@@ -276,6 +295,8 @@ export interface IdempotencyKeysTable {
 export interface DB {
   users: UsersTable;
   otp_challenges: OtpChallengesTable;
+  otp_failures: OtpFailuresTable;
+  rate_limits: RateLimitsTable;
   sessions: SessionsTable;
   businesses: BusinessesTable;
   business_members: BusinessMembersTable;

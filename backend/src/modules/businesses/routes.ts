@@ -17,16 +17,16 @@ import {
   UpdateBusinessBody,
   UpdateLocationBody,
 } from '@hb/shared';
-import type { DbOrTrx } from '../db/index';
-import { requireUser } from '../lib/auth';
-import { getBusiness, requireRole } from '../lib/business-guard';
-import { errors } from '../lib/errors';
-import { isPgError } from '../lib/pg-errors';
-import { withTx } from '../lib/tx';
-import { businessAnalytics } from './businesses/analytics';
-import { hallRoutes } from './businesses/hall-routes';
-import { toBusinessDto } from './businesses/mappers';
-import { findFreeSlug, isValidSlug, slugify } from './businesses/slug';
+import type { DbOrTrx } from '../../db/index';
+import { requireUser } from '../../lib/auth';
+import { getBusiness, requireRole } from '../../lib/business-guard';
+import { errors } from '../../lib/errors';
+import { isPgError } from '../../lib/pg-errors';
+import { withTx } from '../../lib/tx';
+import { businessAnalytics } from './analytics';
+import { hallRoutes } from './hall-routes';
+import { toBusinessDto } from './mappers';
+import { findFreeSlug, isValidSlug, slugify } from './slug';
 
 /**
  * Businesses (prefix /api/v1; all /businesses/:bid/* use preHandler: app.requireBusiness):

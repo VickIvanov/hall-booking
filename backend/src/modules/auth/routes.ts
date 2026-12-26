@@ -9,10 +9,10 @@ import {
   type MembershipDto,
 } from '@hb/shared';
 import { z } from 'zod';
-import type { DbOrTrx } from '../db/index';
-import { requireUser } from '../lib/auth';
-import { toIso } from '../lib/mappers';
-import { requestOtp, verifyOtp } from './auth/otp';
+import type { DbOrTrx } from '../../db/index';
+import { requireUser } from '../../lib/auth';
+import { toIso } from '../../lib/mappers';
+import { requestOtp, verifyOtp } from './otp';
 
 /**
  * Auth (prefix /api/v1):
@@ -22,8 +22,10 @@ import { requestOtp, verifyOtp } from './auth/otp';
  *  PATCH /auth/me           UpdateMeBody → MeResponse
  *  POST /auth/logout        → 204 (revokes current session)
  *
- * Brute force protection is layered: per (IP, phone) request rate limit on both OTP routes, a per-phone cap on
- * issued codes (otp.ts) and a per-challenge wrong-attempt lockout (otp.ts).
+ * Brute force protection is layered (otp.ts): a per (IP, phone) route rate limit, caps on unused codes per
+ * (phone, IP) and per phone, a per-challenge wrong-attempt lockout and a per (phone, IP) wrong-code cap. Every
+ * per-client limit is keyed by the client address, so a stranger cannot lock the phone's owner out. req.ip is the
+ * real client address only with a correct TRUST_PROXY (see config.ts).
  */
 
 /** Rate-limit bucket per client IP + phone (the body schema has already normalized the phone by preHandler). */
@@ -56,7 +58,7 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
       config: { rateLimit: otpRateLimit },
     },
     async (req) => {
-      await requestOtp(app.db, req.body.phone, app.config.OTP_TEST_CODE, app.clock.now());
+      await requestOtp(app.db, req.body.phone, app.config.OTP_TEST_CODE, app.clock.now(), req.ip);
       // No SMS gateway in the prototype: the UI shows the fixed code as a hint.
       return { ok: true as const, dev_code_hint: app.config.OTP_TEST_CODE };
     },
@@ -75,6 +77,7 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
         name: req.body.name,
         now: app.clock.now(),
         sessionTtlDays: app.config.SESSION_TTL_DAYS,
+        ip: req.ip,
       });
       return {
         token: res.token,

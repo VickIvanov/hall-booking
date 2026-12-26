@@ -5,6 +5,7 @@ import type { OtpVerifyResponse } from '@hb/shared';
 import { authApi } from '../api/auth';
 import { errorMessage } from '../api/client';
 import { useAuth } from '../auth/useAuth';
+import { phoneError } from '../lib/phone';
 
 /** Two-step phone login (phone → 4-digit code). Shared by admin and client login pages. */
 export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyResponse) => void }) {
@@ -13,6 +14,7 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
   const [step, setStep] = useState<'phone' | 'code'>('phone');
   const [code, setCode] = useState('');
   const [hint, setHint] = useState<string | null>(null);
+  const [phoneErr, setPhoneErr] = useState<string | null>(null);
 
   const request = useMutation({
     mutationFn: () => authApi.requestOtp({ phone }),
@@ -36,7 +38,9 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          request.mutate();
+          const err = phoneError(phone, 'Укажите номер телефона');
+          setPhoneErr(err);
+          if (!err) request.mutate();
         }}
       >
         <Stack>
@@ -46,7 +50,11 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
             type="tel"
             autoComplete="tel"
             value={phone}
-            onChange={(e) => setPhone(e.currentTarget.value)}
+            onChange={(e) => {
+              setPhone(e.currentTarget.value);
+              setPhoneErr(null);
+            }}
+            error={phoneErr}
             required
             data-autofocus
           />

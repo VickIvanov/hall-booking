@@ -1,7 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
-import { integrationAdminRoutes } from './integrations/admin';
-import { externalRoutes } from './integrations/external';
-import { inboundRoutes } from './integrations/inbound';
+import { integrationAdminRoutes } from './admin';
+import { externalRoutes } from './external';
+import { inboundRoutes } from './inbound';
 
 /**
  * Integrations (prefix /api/v1):

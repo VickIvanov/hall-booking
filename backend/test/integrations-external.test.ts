@@ -424,6 +424,47 @@ describe('external REST API', () => {
     });
   });
 
+  it('one PATCH = one change: a single version bump and a single webhook event, no intermediate states', async () => {
+    const s = await withKey();
+    const b = await makeBooking(ctx.db, s.business, s.hall.id);
+    const later = new Date(b.starts_at.getTime() + 3_600_000);
+    const res = await ctx.app.inject({
+      method: 'PATCH',
+      url: apiPaths.externalBooking(b.id),
+      headers: { ...s.h, 'if-match': '"1"' },
+      payload: {
+        starts_at: later.toISOString(),
+        payment_status: 'paid',
+        external_ref: 'deal-one',
+        status: 'cancelled',
+        cancel_reason: 'Перенос и отмена',
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({
+      version: 2,
+      status: 'cancelled',
+      payment_status: 'paid',
+      external_ref: 'deal-one',
+      starts_at: later.toISOString(),
+    });
+    const events = await ctx.db
+      .selectFrom('outbox_events')
+      .select(['type', 'source', 'payload'])
+      .where('aggregate_id', '=', b.id)
+      .orderBy('seq')
+      .execute();
+    expect(events.map((e) => e.type)).toEqual(['booking.created', 'booking.cancelled']);
+    const last = events[1]!.payload as { previous: Record<string, unknown>; booking: { version: number } };
+    expect(last.booking.version).toBe(2);
+    expect(last.previous).toMatchObject({
+      starts_at: b.starts_at.toISOString(),
+      payment_status: 'unpaid',
+      external_ref: null,
+      status: 'confirmed',
+    });
+  });
+
   it('validates Idempotency-Key length and request bodies', async () => {
     const s = await withKey();
     const b = await makeBooking(ctx.db, s.business, s.hall.id);

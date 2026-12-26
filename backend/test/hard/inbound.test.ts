@@ -128,7 +128,7 @@ describe('replay and duplicates', () => {
     expect(b2now.status).toBe('pending');
   });
 
-  it('a cancel repeated under NEW event ids is applied once; later copies are stored 409 INVALID_TRANSITION', async () => {
+  it('a cancel repeated under NEW event ids is applied once; later copies are a stored 200 noop', async () => {
     const b = await newBooking();
     const r1 = await ctx.app.inject(
       inbound(ep, { event_id: evId('c'), type: 'booking.cancelled', booking_id: b.id, occurred_at: at }),
@@ -137,10 +137,20 @@ describe('replay and duplicates', () => {
       inbound(ep, { event_id: evId('c'), type: 'booking.cancelled', booking_id: b.id, occurred_at: at }),
     );
     expect(r1.statusCode).toBe(200);
-    // cancelling an already cancelled booking is a no-op for the desired state
-    expect([200, 409]).toContain(r2.statusCode);
-    if (r2.statusCode === 200) expect(r2.json().result).toBe('noop');
-    else expect(errCode(r2)).toBe('INVALID_TRANSITION');
+    // Sequential requests → deterministic contract: cancelling an already cancelled booking is a no-op for the
+    // desired state (200 noop, stored and replayed like any other outcome), never a second booking.cancelled.
+    expect(r2.statusCode).toBe(200);
+    expect(r2.json()).toMatchObject({ result: 'noop', status: 'cancelled' });
+    const replay = await ctx.app.inject(
+      inbound(ep, {
+        event_id: r2.json().event_id,
+        type: 'booking.cancelled',
+        booking_id: b.id,
+        occurred_at: at,
+      }),
+    );
+    expect(replay.statusCode).toBe(200);
+    expect(replay.headers['idempotent-replayed']).toBe('true');
     expect((await events(b.id)).filter((e) => e.type === 'booking.cancelled')).toHaveLength(1);
   });
 });
@@ -215,7 +225,62 @@ describe('out-of-order delivery', () => {
     expect(r3.json()).toMatchObject({ status: 'confirmed', result: 'applied' });
   });
 
-  it('status ping-pong pending→confirmed→pending applies in arrival order, one event each', async () => {
+  it('an older status change delivered after a newer one is a stored 200 "stale" with no effect', async () => {
+    const b = await newBooking({ status: 'confirmed' });
+    const t1 = new Date(NOW.getTime() - 120_000).toISOString();
+    const t2 = new Date(NOW.getTime() - 60_000).toISOString();
+    // The CRM did confirmed→pending at t1, then pending→confirmed at t2; the t2 webhook arrives first.
+    const newer = {
+      event_id: evId('rev-new'),
+      type: 'booking.status_changed',
+      booking_id: b.id,
+      status: 'pending',
+      occurred_at: t2,
+    };
+    const older = {
+      event_id: evId('rev-old'),
+      type: 'booking.status_changed',
+      booking_id: b.id,
+      status: 'confirmed',
+      payment_status: 'paid',
+      occurred_at: t1,
+    };
+    const r1 = await ctx.app.inject(inbound(ep, newer));
+    expect(r1.json()).toMatchObject({ result: 'applied', status: 'pending' });
+    const r2 = await ctx.app.inject(inbound(ep, older));
+    expect(r2.statusCode).toBe(200);
+    expect(r2.json()).toMatchObject({ result: 'stale', status: 'pending', payment_status: 'unpaid' });
+    const row = await ctx.db
+      .selectFrom('bookings')
+      .select(['status', 'payment_status', 'version'])
+      .where('id', '=', b.id)
+      .executeTakeFirstOrThrow();
+    expect(row).toEqual({ status: 'pending', payment_status: 'unpaid', version: 2 });
+    expect((await events(b.id)).map((e) => e.type)).toEqual(['booking.created', 'booking.updated']);
+    // A noop event also advances the watermark: same status at t3, then an older t2.5 change is stale too.
+    const t3 = new Date(NOW.getTime() - 30_000).toISOString();
+    const noop = await ctx.app.inject(
+      inbound(ep, {
+        event_id: evId('rev-noop'),
+        type: 'booking.status_changed',
+        booking_id: b.id,
+        status: 'pending',
+        occurred_at: t3,
+      }),
+    );
+    expect(noop.json().result).toBe('noop');
+    const between = await ctx.app.inject(
+      inbound(ep, {
+        event_id: evId('rev-mid'),
+        type: 'booking.cancelled',
+        booking_id: b.id,
+        occurred_at: new Date(NOW.getTime() - 45_000).toISOString(),
+      }),
+    );
+    expect(between.json()).toMatchObject({ result: 'stale', status: 'pending' });
+  });
+
+  it('status ping-pong with equal occurred_at applies in arrival order, one event each', async () => {
     const b = await newBooking({ status: 'pending' });
     for (const status of ['confirmed', 'pending', 'confirmed']) {
       const r = await ctx.app.inject(

@@ -22,7 +22,7 @@ import { assertNoOverlaps, loadWorkingHours, replaceWorkingHours } from './worki
 const secured = { security: [{ bearer: [] }], tags: ['halls'] };
 
 /** Hall of the business or 404 (also for halls of other tenants). */
-export async function loadHall(
+export async function loadHallRow(
   db: DbOrTrx,
   businessId: string,
   hallId: string,
@@ -116,7 +116,7 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get(
     '/businesses/:bid/halls/:id',
     { preHandler: app.requireBusiness, schema: { ...secured, params: IdParams, response: { 200: HallDto } } },
-    async (req) => hallDto(app.db, await loadHall(app.db, getBusiness(req).id, req.params.id)),
+    async (req) => hallDto(app.db, await loadHallRow(app.db, getBusiness(req).id, req.params.id)),
   );
 
   app.patch(
@@ -128,7 +128,7 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => {
       const business = getBusiness(req);
       return withTx(app.db, async (trx) => {
-        const current = await loadHall(trx, business.id, req.params.id, { forUpdate: true });
+        const current = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         if (req.body.location_id) await assertLocation(trx, business.id, req.body.location_id);
         const changes = Object.fromEntries(Object.entries(req.body).filter(([, v]) => v !== undefined));
         const hall =
@@ -155,7 +155,7 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req, reply) => {
       const business = getBusiness(req);
       await withTx(app.db, async (trx) => {
-        const hall = await loadHall(trx, business.id, req.params.id, { forUpdate: true });
+        const hall = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         const booking = await trx
           .selectFrom('bookings')
           .select('id')
@@ -194,7 +194,7 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
       const business = getBusiness(req);
       return withTx(app.db, async (trx) => {
         // Row lock serializes concurrent replacements of the same hall's schedule.
-        const hall = await loadHall(trx, business.id, req.params.id, { forUpdate: true });
+        const hall = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         const intervals = await replaceWorkingHours(trx, hall.id, req.body.intervals);
         return { hall_id: hall.id, intervals };
       });

@@ -105,7 +105,8 @@ export type DeliveryListResponse = z.infer<typeof DeliveryListResponse>;
 // GET /deliveries/:id → WebhookDeliveryDetailDto (includes the payload that is/was sent)
 export const WebhookDeliveryDetailDto = WebhookDeliveryDto.extend({ payload: WebhookPayload });
 export type WebhookDeliveryDetailDto = z.infer<typeof WebhookDeliveryDetailDto>;
-// POST /deliveries/:id/retry → WebhookDeliveryDto (status → pending, next_attempt_at = now; delivered → 409 INVALID_TRANSITION)
+// POST /deliveries/:id/retry → WebhookDeliveryDto (status → pending, next_attempt_at = now, attempts reset, sent with
+// X-Webhook-Replay: 1; delivered → 409 INVALID_TRANSITION; attempt in flight → 409 IN_FLIGHT)
 
 // ── Inbound: POST /api/v1/integrations/inbound/:endpointId  (no session; HMAC-signed with endpoint secret,
 // same headers as outbound). Bad signature / stale timestamp (> 5 min) → 401 INVALID_SIGNATURE.
@@ -138,8 +139,11 @@ export const InboundEventParams = z.object({ endpointId: Uuid });
 /** 200 result. Errors (404 unknown booking, 409 invalid transition) use the standard error shape and are stored too. */
 export const InboundResultDto = z.object({
   event_id: z.string(),
-  /** applied = state changed; noop = already in target state. */
-  result: z.enum(['applied', 'noop']),
+  /**
+   * applied = state changed; noop = already in target state; stale = occurred_at is older than an event already
+   * accepted for this booking (out-of-order delivery) — stored, no effect.
+   */
+  result: z.enum(['applied', 'noop', 'stale']),
   booking_id: Uuid,
   status: BookingStatus,
   payment_status: PaymentStatus,

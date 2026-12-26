@@ -66,6 +66,22 @@ describe('grid geometry', () => {
     expect(openRangesFor(h, '2030-01-13')).toEqual([]);
   });
 
+  it('touching and overlapping intervals are merged like on the server', () => {
+    const h = hall({
+      working_hours: [
+        { weekday: 1, opens_at: '12:15', closes_at: '18:00' },
+        { weekday: 1, opens_at: '09:00', closes_at: '12:15' },
+        { weekday: 1, opens_at: '17:00', closes_at: '19:00' },
+        { weekday: 1, opens_at: '20:00', closes_at: '22:00' },
+      ],
+    });
+    expect(openRangesFor(h, DATE)).toEqual([
+      { start: 540, end: 1140 },
+      { start: 1200, end: 1320 },
+    ]);
+    expect(startOptions(openRangesFor(h, DATE), 30)).not.toContain(12 * 60 + 15);
+  });
+
   it('grid step is the smallest hall step clamped to 15..60', () => {
     expect(gridStep([])).toBe(30);
     expect(gridStep([hall({ slot_step_min: 60 }), hall({ slot_step_min: 30 })])).toBe(30);

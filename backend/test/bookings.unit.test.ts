@@ -10,6 +10,7 @@ import {
 import { seriesOccurrences } from '../src/modules/bookings/series';
 import { canClientCancel, cancelDeadline } from '../src/modules/bookings/client';
 import { slotViolation } from '../src/modules/bookings/validation';
+import { hallAvailability } from '../src/modules/bookings/availability';
 
 const d = (iso: string) => new Date(iso);
 const every = (opens: string, closes: string) =>
@@ -116,6 +117,51 @@ describe('slotViolation', () => {
     expect(check('2030-01-08T07:00:00Z', '2030-01-08T08:30:00Z', { slot_step_min: 60 })).toBe(
       'INVALID_DURATION',
     );
+  });
+
+  it('uses the per-day grid of availability when an off-grid opening continues across midnight', () => {
+    // Every day 00:00–02:00 + 09:10–24:00 (Moscow). The interval merged across midnight starts at 09:10 the
+    // previous day, but availability builds the grid per local date: 00:00, 00:30, 01:00 and 09:10, 09:40, ...
+    const hours = [1, 2, 3, 4, 5, 6, 7]
+      .flatMap((weekday) => [
+        { weekday, opens_at: '00:00', closes_at: '02:00' },
+        { weekday, opens_at: '09:10', closes_at: '24:00' },
+      ])
+      .map((h, i) => ({ id: String(i), hall_id: 'h', ...h }));
+    const at = (start: string, end: string) =>
+      slotViolation({ ...base, hours, hall: hall(), start: d(start), end: d(end) })?.code ?? null;
+    const date = '2030-01-08';
+    const day = hallAvailability(
+      'Europe/Moscow',
+      hall(),
+      hours,
+      [],
+      date,
+      { rules: [], discounts: [] },
+      base.now,
+    );
+    const starts = day.slots.map((s) => s.starts_at);
+    expect(starts.slice(0, 3)).toEqual([
+      '2030-01-07T21:00:00.000Z', // 00:00
+      '2030-01-07T21:30:00.000Z',
+      '2030-01-07T22:00:00.000Z',
+    ]);
+    expect(starts[4]).toBe('2030-01-08T06:10:00.000Z'); // 09:10
+    // Every slot availability offers as a start of a 60-min booking is accepted by validation…
+    for (const s of day.slots) {
+      const end = new Date(new Date(s.starts_at).getTime() + 3_600_000).toISOString();
+      const fits =
+        day.open.some((o) => o.starts_at <= s.starts_at && end <= o.ends_at) ||
+        // 23:30–00:30 continues into the next day's 00:00 interval
+        s.starts_at >= '2030-01-08T20:00:00.000Z';
+      if (fits) expect(at(s.starts_at, end), s.starts_at).toBeNull();
+    }
+    // …including a booking crossing midnight from the evening interval into the 00:00 one.
+    expect(at('2030-01-08T20:40:00Z', '2030-01-08T21:40:00Z')).toBeNull(); // 23:40–00:40
+    // Off-grid starts are still rejected.
+    expect(at('2030-01-07T21:10:00Z', '2030-01-07T22:10:00Z')).toBe('INVALID_DURATION'); // 00:10
+    expect(at('2030-01-08T06:00:00Z', '2030-01-08T07:00:00Z')).toBe('OUTSIDE_WORKING_HOURS'); // 09:00
+    expect(at('2030-01-08T06:30:00Z', '2030-01-08T07:30:00Z')).toBe('INVALID_DURATION'); // 09:30
   });
 });
 

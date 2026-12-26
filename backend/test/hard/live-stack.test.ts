@@ -1,6 +1,7 @@
 /**
  * The same hard properties over real HTTP against the running stack (docker compose: nginx → backend → Postgres).
- * Base URL: HB_LIVE_URL (default http://localhost:8080). Skipped when the stack is not reachable.
+ * Base URL: HB_LIVE_URL (default http://localhost:8080). Run with `npm run test:live -w @hb/backend`; it is excluded
+ * from the default `vitest run` and FAILS (never silently skips) when the stack is not reachable.
  * Uses fresh phones and businesses per run, so it can run next to other test agents and the demo data.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -18,6 +19,7 @@ async function reachable(): Promise<boolean> {
   }
 }
 const live = await reachable();
+if (!live) throw new Error(`live stack is not reachable at ${BASE} (start it: docker compose up -d --wait)`);
 
 interface Http {
   status: number;
@@ -98,7 +100,7 @@ async function business(token: string, tag: string) {
   return { id: b.body.id as string, slug: b.body.slug as string, hallId: h.body.id as string };
 }
 
-describe.skipIf(!live)(`live stack at ${BASE}`, () => {
+describe(`live stack at ${BASE}`, () => {
   let tokenA: string;
   let tokenB: string;
   let A: Awaited<ReturnType<typeof business>>;
@@ -129,9 +131,21 @@ describe.skipIf(!live)(`live stack at ${BASE}`, () => {
         }),
       ),
     );
+    // Parallel by design: which of the overlapping requests wins is up to the race, but every loser is a clean
+    // 409 SLOT_TAKEN, the first request of the earliest start always fits, and identical pairs never both win.
     for (const r of results) {
-      expect([201, 409], JSON.stringify(r.body)).toContain(r.status);
-      if (r.status === 409) expect(r.body.error.code).toBe('SLOT_TAKEN');
+      if (r.status !== 201) {
+        expect(r.status, JSON.stringify(r.body)).toBe(409);
+        expect(r.body.error.code).toBe('SLOT_TAKEN');
+      }
+    }
+    const created = results.filter((r) => r.status === 201).length;
+    expect(created).toBeGreaterThanOrEqual(1);
+    expect(created).toBeLessThanOrEqual(7); // starts 08:00…17:30 every 30 min fit at most 7 disjoint 90-min sessions
+    for (let i = 0; i < 20; i += 1) {
+      expect(results[i]!.status === 201 && results[i + 20]!.status === 201, `start #${i} booked twice`).toBe(
+        false,
+      );
     }
     const list = await http(
       'GET',
@@ -225,11 +239,17 @@ describe.skipIf(!live)(`live stack at ${BASE}`, () => {
   });
 
   it('inbound webhook over HTTP: forged → 401, valid → applied once, duplicate replayed', async () => {
-    const ep = await http('POST', apiPaths.endpoints(A.id), {
+    // SSRF guard: loopback targets are refused; a public URL is accepted (deliveries to it just fail and retry)
+    const internal = await http('POST', apiPaths.endpoints(A.id), {
       token: tokenA,
       body: { name: 'live', url: 'http://127.0.0.1:9/never' },
     });
-    expect(ep.status).toBe(201);
+    expect(internal.status).toBe(400);
+    const ep = await http('POST', apiPaths.endpoints(A.id), {
+      token: tokenA,
+      body: { name: 'live', url: 'https://crm.example.com/never' },
+    });
+    expect(ep.status, JSON.stringify(ep.body)).toBe(201);
     const target = await http('POST', apiPaths.bookings(A.id), {
       token: tokenA,
       body: {

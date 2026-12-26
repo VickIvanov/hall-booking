@@ -5,15 +5,16 @@
  */
 import { sql } from 'kysely';
 import { DateTime } from 'luxon';
-import type { CreateSeriesResponse, SeriesConflict } from '@hb/shared';
-import type { Trx } from '../../db/index';
+import type { CreateSeriesResponse, SeriesConflict, SeriesDto } from '@hb/shared';
+import type { DbOrTrx, Trx } from '../../db/index';
 import type { Booking, Business } from '../../db/types';
 import { AppError, errors } from '../../lib/errors';
-import { toBookingDto, toIso } from '../../lib/mappers';
+import { toIso } from '../../lib/mappers';
+import { toBookingDto } from './mappers';
 import { mapPgError } from '../../lib/pg-errors';
 import { addMinutes } from './local-time';
-import { createBooking, lockHalls } from './service';
-import { loadHall, slotViolation } from './validation';
+import { cancelBooking, createBooking, lockHalls } from './service';
+import { loadHallWithHours, slotViolation } from './validation';
 
 export interface CreateSeriesInput {
   business: Pick<Business, 'id' | 'timezone'>;
@@ -53,7 +54,7 @@ const conflictOf = (o: { start: Date; end: Date }, err: AppError): SeriesConflic
 
 export async function createSeries(trx: Trx, input: CreateSeriesInput): Promise<CreateSeriesResponse> {
   const { business, now } = input;
-  const preloaded = await loadHall(trx, business.id, input.hallId);
+  const preloaded = await loadHallWithHours(trx, business.id, input.hallId);
   // Held at the top level so it survives the per-occurrence savepoint rollbacks.
   await lockHalls(trx, [preloaded.hall.id]);
   const occurrences = seriesOccurrences(
@@ -161,4 +162,74 @@ export async function createSeries(trx: Trx, input: CreateSeriesInput): Promise<
       .execute();
   }
   return { series_id: series.id, created: created.map(toBookingDto), conflicts };
+}
+
+/** The series with all its bookings (incl. cancelled), or 404. */
+export async function getSeries(
+  db: DbOrTrx,
+  business: Pick<Business, 'id'>,
+  seriesId: string,
+): Promise<SeriesDto> {
+  const series = await db
+    .selectFrom('booking_series')
+    .selectAll()
+    .where('id', '=', seriesId)
+    .where('business_id', '=', business.id)
+    .executeTakeFirst();
+  if (!series) throw errors.notFound('Серия не найдена');
+  const bookings = await db
+    .selectFrom('bookings')
+    .selectAll()
+    .where('series_id', '=', series.id)
+    .where('business_id', '=', business.id)
+    .orderBy('starts_at')
+    .execute();
+  return {
+    id: series.id,
+    hall_id: series.hall_id,
+    client_name: series.client_name,
+    client_phone: series.client_phone,
+    rule: series.rule,
+    comment: series.comment,
+    created_at: toIso(series.created_at),
+    bookings: bookings.map(toBookingDto),
+  };
+}
+
+/** Cancels the live future occurrences of a series (past and running ones stay as history). */
+export async function cancelSeries(
+  trx: Trx,
+  input: { business: Pick<Business, 'id' | 'timezone'>; seriesId: string; reason: string | null; now: Date },
+): Promise<Booking[]> {
+  const { business, now } = input;
+  const series = await trx
+    .selectFrom('booking_series')
+    .select('id')
+    .where('id', '=', input.seriesId)
+    .where('business_id', '=', business.id)
+    .executeTakeFirst();
+  if (!series) throw errors.notFound('Серия не найдена');
+  const future = await trx
+    .selectFrom('bookings')
+    .select('id')
+    .where('series_id', '=', series.id)
+    .where('business_id', '=', business.id)
+    .where('status', '<>', 'cancelled')
+    .where('starts_at', '>', now)
+    .orderBy('starts_at')
+    .execute();
+  const out: Booking[] = [];
+  for (const { id } of future) {
+    out.push(
+      await cancelBooking(trx, {
+        business,
+        bookingId: id,
+        reason: input.reason,
+        cancelledBy: 'admin',
+        source: 'admin',
+        now,
+      }),
+    );
+  }
+  return out;
 }

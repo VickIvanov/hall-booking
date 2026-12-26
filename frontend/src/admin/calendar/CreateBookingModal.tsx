@@ -213,12 +213,15 @@ function CreateBookingForm({
               </Group>
             </Collapse>
             {!repeat && (
-              <Group grow align="flex-start">
+              // Stacked full-width controls: side by side they clip «Ожидает» / «Оплачено» on phones.
+              <Stack gap="xs" data-testid="status-payment">
                 <Stack gap={4}>
                   <Text size="sm" fw={500}>
                     Статус
                   </Text>
                   <SegmentedControl
+                    fullWidth
+                    aria-label="Статус"
                     value={status}
                     onChange={(v) => setStatus(v as typeof status)}
                     data={[
@@ -232,6 +235,8 @@ function CreateBookingForm({
                     Оплата
                   </Text>
                   <SegmentedControl
+                    fullWidth
+                    aria-label="Оплата"
                     value={payment}
                     onChange={(v) => setPayment(v as typeof payment)}
                     data={[
@@ -240,7 +245,7 @@ function CreateBookingForm({
                     ]}
                   />
                 </Stack>
-              </Group>
+              </Stack>
             )}
           </Stack>
         </Grid.Col>

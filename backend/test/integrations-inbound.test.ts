@@ -124,6 +124,19 @@ describe('inbound webhooks: authentication', () => {
     );
     expect(bad.statusCode).toBe(400);
     expect(bad.json().error.code).toBe('VALIDATION_ERROR');
+    // Same details shape as every other route: [{ path: '/a/b', message }] — not raw zod issues.
+    const malformed = await ctx.app.inject(
+      signedInbound(on.endpoint.id, {
+        event_id: eventId(),
+        type: 'booking.cancelled',
+        booking_id: 'not-a-uuid',
+        occurred_at: occurred_at(),
+      }),
+    );
+    expect(malformed.statusCode).toBe(400);
+    const details = malformed.json().error.details as Record<string, unknown>[];
+    expect(details).toContainEqual({ path: '/booking_id', message: expect.any(String) });
+    for (const d of details) expect(Object.keys(d).sort()).toEqual(['message', 'path']);
     const badJson = await ctx.app.inject(signedInbound(on.endpoint.id, {}, { raw: '{not json' }));
     expect(badJson.statusCode).toBe(400);
   });
@@ -359,6 +372,14 @@ describe('inbound webhooks: effects and dedupe', () => {
       status: 'confirmed',
       payment_status: 'paid',
     });
+    // Status + payment of one inbound event = ONE change: one version bump, one outbound event with both previous values.
+    const external = (await eventsFor(b.id)).filter((e) => e.source === 'external');
+    expect(external).toHaveLength(1);
+    expect((external[0]!.payload as { previous: object }).previous).toEqual({
+      status: 'pending',
+      payment_status: 'unpaid',
+    });
+    expect((await bookingRow(b.id)).version).toBe(2);
     const before = (await eventsFor(b.id)).length;
     const noop = await ctx.app.inject(signedInbound(s.endpoint.id, { event_id: eventId(), ...change }));
     expect(noop.json().result).toBe('noop');

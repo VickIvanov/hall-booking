@@ -1,4 +1,4 @@
-import type { ErrorCode } from '@hb/shared';
+import type { ErrorCode, ErrorResponse } from '@hb/shared';
 
 /** Throw anywhere in a request; the error handler renders `{ error: { code, message, details? } }`. */
 export class AppError extends Error {
@@ -10,6 +10,17 @@ export class AppError extends Error {
   ) {
     super(message);
     this.name = 'AppError';
+  }
+
+  /** The uniform error body: `{ error: { code, message, details? } }`. */
+  toBody(): ErrorResponse {
+    return {
+      error: {
+        code: this.code,
+        message: this.message,
+        ...(this.details !== undefined && { details: this.details }),
+      },
+    };
   }
 }
 
@@ -31,6 +42,12 @@ export const errors = {
     }),
   unprocessable: (code: ErrorCode = 'UNPROCESSABLE', message = 'Операция невозможна', details?: unknown) =>
     new AppError(422, code, message, details),
-  rateLimited: (message = 'Слишком много попыток, попробуйте позже') =>
-    new AppError(429, 'RATE_LIMITED', message),
+  /** retryAfterSec → details.retry_after_sec and a Retry-After header. */
+  rateLimited: (message = 'Слишком много попыток, попробуйте позже', retryAfterSec?: number) =>
+    new AppError(
+      429,
+      'RATE_LIMITED',
+      message,
+      retryAfterSec !== undefined ? { retry_after_sec: retryAfterSec } : undefined,
+    ),
 };

@@ -6,7 +6,7 @@
 import type { DbOrTrx } from '../../db/index';
 import type { Hall, WorkingHoursRow } from '../../db/types';
 import { type AppError, errors } from '../../lib/errors';
-import { containingOpenInterval, minutesBetween } from './local-time';
+import { containingOpenInterval, minutesBetween, slotGridOrigin } from './local-time';
 
 /** One booking spans at most a day (longer stays are a series or several bookings). */
 export const MAX_BOOKING_MINUTES = 24 * 60;
@@ -17,7 +17,11 @@ export interface HallWithHours {
 }
 
 /** Loads a hall of the business with its working hours; unknown / foreign hall → 404. */
-export async function loadHall(db: DbOrTrx, businessId: string, hallId: string): Promise<HallWithHours> {
+export async function loadHallWithHours(
+  db: DbOrTrx,
+  businessId: string,
+  hallId: string,
+): Promise<HallWithHours> {
   const hall = await db
     .selectFrom('halls')
     .selectAll()
@@ -40,10 +44,24 @@ export interface SlotCheck {
   start: Date;
   end: Date;
   now: Date;
+  /**
+   * Current time of the booking being edited. A session that is in progress (started, not ended) may keep its start
+   * in the past while being extended, shortened or moved to another hall, as long as it still ends in the future:
+   * only time it newly occupies must lie ahead.
+   */
+  current?: { start: Date; end: Date };
 }
 
 /** Returns the first violated rule as an AppError, or null when the slot is acceptable. */
-export function slotViolation({ timezone, hall, hours, start, end, now }: SlotCheck): AppError | null {
+export function slotViolation({
+  timezone,
+  hall,
+  hours,
+  start,
+  end,
+  now,
+  current,
+}: SlotCheck): AppError | null {
   if (!hall.is_active) return errors.unprocessable('HALL_INACTIVE', 'Зал недоступен для бронирования');
   const minutes = minutesBetween(start, end);
   if (!(minutes > 0)) {
@@ -68,14 +86,21 @@ export function slotViolation({ timezone, hall, hours, start, end, now }: SlotCh
       { slot_step_min: hall.slot_step_min },
     );
   }
-  if (start.getTime() < now.getTime()) {
+  const ongoing =
+    current !== undefined &&
+    current.start.getTime() === start.getTime() &&
+    current.start.getTime() <= now.getTime() &&
+    current.end.getTime() > now.getTime() &&
+    end.getTime() > now.getTime();
+  if (start.getTime() < now.getTime() && !ongoing) {
     return errors.unprocessable('IN_PAST', 'Нельзя забронировать время в прошлом');
   }
   const open = containingOpenInterval(hours, start, end, timezone);
   if (!open) {
     return errors.unprocessable('OUTSIDE_WORKING_HOURS', 'Зал в это время не работает');
   }
-  const offset = minutesBetween(open.start, start);
+  // Same grid as availability: per local date, from the opening of the day's interval containing the start.
+  const offset = minutesBetween(slotGridOrigin(hours, start, timezone) ?? open.start, start);
   if (!Number.isInteger(offset) || offset % hall.slot_step_min !== 0) {
     return errors.unprocessable(
       'INVALID_DURATION',

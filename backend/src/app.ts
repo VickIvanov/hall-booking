@@ -10,17 +10,18 @@ import {
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
 import { API_PREFIX } from '@hb/shared';
-import type { Config } from './config';
+import { trustProxySetting, type Config } from './config';
 import type { Db } from './db/index';
 import type { Clock } from './types/fastify';
 import { authPlugin } from './lib/auth';
 import { businessGuardPlugin } from './lib/business-guard';
 import { registerErrorHandler } from './lib/error-handler';
-import authRoutes from './modules/auth';
-import businessRoutes from './modules/businesses';
-import pricingRoutes from './modules/pricing';
-import bookingRoutes from './modules/bookings';
-import integrationRoutes from './modules/integrations';
+import { pgRateLimitStore } from './lib/rate-limit-store';
+import authRoutes from './modules/auth/routes';
+import businessRoutes from './modules/businesses/routes';
+import pricingRoutes from './modules/pricing/routes';
+import bookingRoutes from './modules/bookings/routes';
+import integrationRoutes from './modules/integrations/routes';
 
 export interface BuildAppOptions {
   config: Config;
@@ -33,7 +34,9 @@ export interface BuildAppOptions {
 export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
     logger: opts.logger ?? false,
-    trustProxy: true,
+    // Only the configured proxy hops are trusted for X-Forwarded-For (TRUST_PROXY, e.g. 1 behind nginx);
+    // trusting everything would let any client pick its own req.ip and bypass every per-IP limit.
+    trustProxy: trustProxySetting(opts.config),
   }).withTypeProvider<ZodTypeProvider>();
 
   app.setValidatorCompiler(validatorCompiler);
@@ -51,8 +54,12 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'If-Match', 'Idempotency-Key', 'X-Api-Key'],
   });
-  // Opt-in per route: { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }
-  await app.register(rateLimit, { global: false });
+  // Opt-in per route: { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }. Counters live in Postgres
+  // (shared by all replicas) unless RATE_LIMIT_STORE=memory.
+  await app.register(rateLimit, {
+    global: false,
+    ...(opts.config.RATE_LIMIT_STORE === 'postgres' && { store: pgRateLimitStore(opts.db) }),
+  });
 
   await app.register(swagger, {
     openapi: {

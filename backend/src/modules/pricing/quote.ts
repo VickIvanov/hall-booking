@@ -1,13 +1,13 @@
 /**
  * Quote = price of a hypothetical booking. Uses exactly the same loader, promo validation and engine as booking
- * creation (modules/bookings/pricing.ts), so the quoted total equals the price stored when the booking is made.
+ * creation (modules/pricing/engine.ts), so the quoted total equals the price stored when the booking is made.
  * Does not check availability / working hours (that happens when booking).
  */
 import { MAX_PRICED_MINUTES, type QuoteResponse } from '@hb/shared';
 import type { DbOrTrx } from '../../db/index';
 import type { Business, PromoCode } from '../../db/types';
 import { AppError, errors } from '../../lib/errors';
-import { findValidPromo, loadPricingData, priceFor, toPricingPromo } from '../bookings/pricing';
+import { findValidPromo, loadPricingData, priceFor, toPricingPromo } from './engine';
 
 export interface QuoteInput {
   hall_id: string;

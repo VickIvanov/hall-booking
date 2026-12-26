@@ -15,6 +15,8 @@ export default tseslint.config(
       'test-results/**',
       'e2e/test-results/**',
       'e2e/playwright-report/**',
+      'e2e/_*.mjs',
+      '.data/**',
     ],
   },
   js.configs.recommended,

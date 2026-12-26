@@ -195,6 +195,118 @@ describe('IntegrationsPage', () => {
     });
   });
 
+  it('connecting the mock CRM explains how to configure it with the new secret and endpoint id', async () => {
+    const created = { ...endpoint, id: EP, secret: 'whsec_new_endpoint_secret' };
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [] }),
+      [`POST ${apiPaths.endpoints(BID)}`]: () => ({ status: 201, body: created }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
+    expect(
+      await screen.findByText(/скопируйте секрет и ID подключения в настройки мок CRM/),
+    ).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Подключить систему' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Мок CRM (docker)' }));
+    expect(within(dialog).getByText(/вставить в настройки мок CRM/)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    const setup = await screen.findByTestId('mock-crm-setup');
+    expect(within(setup).getByDisplayValue('whsec_new_endpoint_secret')).toBeInTheDocument();
+    expect(within(setup).getByDisplayValue(EP)).toBeInTheDocument();
+    expect(within(setup).getByRole('link', { name: 'localhost:4000' })).toHaveAttribute(
+      'href',
+      'http://localhost:4000',
+    );
+    expect(within(setup).getByText(/начнёт получать 401/)).toBeInTheDocument();
+  });
+
+  it('a non-mock endpoint does not show the mock CRM setup', async () => {
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [] }),
+      [`POST ${apiPaths.endpoints(BID)}`]: () => ({
+        status: 201,
+        body: { ...endpoint, url: 'https://crm.example.com/hook', secret: 's' },
+      }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
+    await user.click(await screen.findByRole('button', { name: 'Подключить систему' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/URL для вебхуков/), 'https://crm.example.com/hook');
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('mock-crm-setup')).not.toBeInTheDocument();
+  });
+
+  it('existing mock CRM endpoint card links to the setup instructions with the revealed secret', async () => {
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.endpointSecret(BID, EP)}`]: () => ok({ ...endpoint, secret: 'whsec_full_secret' }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
+    await user.click(await screen.findByRole('button', { name: 'Как настроить мок CRM' }));
+    const setup = await screen.findByTestId('mock-crm-setup');
+    expect(await within(setup).findByDisplayValue('whsec_full_secret')).toBeInTheDocument();
+    expect(within(setup).getByDisplayValue(EP)).toBeInTheDocument();
+  });
+
+  it('inbound log shows Russian event types and the stored reason of 404/409 results', async () => {
+    const base = {
+      endpoint_id: EP,
+      booking_id: null,
+      payload: {},
+      received_at: '2029-01-01T00:00:00Z',
+    };
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.inboundEvents(BID)}`]: () =>
+        ok({
+          items: [
+            {
+              ...base,
+              id: 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1',
+              event_id: 'evt-1',
+              type: 'booking.status_changed',
+              result_status: 409,
+              result_body: {
+                error: { code: 'INVALID_TRANSITION', message: 'Нельзя подтвердить отменённое бронирование' },
+              },
+            },
+            {
+              ...base,
+              id: 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2',
+              event_id: 'evt-2',
+              type: 'booking.cancelled',
+              result_status: 404,
+              result_body: { error: { code: 'NOT_FOUND', message: 'Бронирование не найдено' } },
+            },
+            {
+              ...base,
+              id: 'c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3',
+              event_id: 'evt-3',
+              type: 'booking.cancelled',
+              result_status: 200,
+              result_body: { ok: true },
+            },
+          ],
+        }),
+    });
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=inbound`);
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('Смена статуса')).toBeInTheDocument();
+    expect(within(table).getAllByText('Отмена')).toHaveLength(2);
+    expect(within(table).queryByText('booking.status_changed')).not.toBeInTheDocument();
+    expect(within(table).getByText('Нельзя подтвердить отменённое бронирование')).toBeInTheDocument();
+    expect(within(table).getByText('Бронирование не найдено')).toBeInTheDocument();
+    expect(within(table).getAllByTestId('inbound-reason')).toHaveLength(2);
+  });
+
   it('deliveries log shows failures and retries dead deliveries', async () => {
     const delivery = {
       id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
@@ -254,6 +366,31 @@ describe('IntegrationsPage', () => {
     expect(await screen.findByDisplayValue('hbk_abcd_secret')).toBeInTheDocument();
     expect(screen.getByText(/больше не сможем его показать/)).toBeInTheDocument();
     expect(screen.getByText(/Idempotency-Key/, { selector: 'pre' })).toBeInTheDocument();
+  });
+});
+
+describe('IntegrationsPage API keys table', () => {
+  it('scrolls inside its own container instead of widening the page', async () => {
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.apiKeys(BID)}`]: () =>
+        ok({
+          items: [
+            {
+              id: 'k',
+              name: 'CRM',
+              key_prefix: 'hbk_abcd',
+              created_at: '2029-01-01T00:00:00Z',
+              last_used_at: null,
+              revoked_at: null,
+            },
+          ],
+        }),
+    });
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=api-keys`);
+    const table = await screen.findByRole('table');
+    expect(screen.getByTestId('api-keys-scroll')).toContainElement(table);
+    expect(within(table).getByText('Активен')).toBeInTheDocument();
   });
 });
 

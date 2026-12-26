@@ -136,6 +136,21 @@ describe('WorkingHoursEditor', () => {
     await user.click(screen.getByRole('button', { name: 'Будни / выходные' }));
     expect(value()[5]).toEqual([{ opens_at: '10:00', closes_at: '22:00' }]);
   });
+
+  it('mobile layout: day actions sit on the toggle line, interval rows may wrap', () => {
+    renderWithProviders(<Harness initial={presetSchedule('daily-9-23')} />);
+    const header = screen.getByTestId('weekday-1-header');
+    // «+» and «копировать» are on the same line as the day switch, not after the intervals
+    expect(within(header).getByLabelText('Понедельник: открыт')).toBeInTheDocument();
+    expect(within(header).getByLabelText('Добавить интервал: Понедельник')).toBeInTheDocument();
+    expect(within(header).getByLabelText('Скопировать Понедельник на все дни')).toBeInTheDocument();
+    expect(within(header).queryByRole('textbox', { name: 'Пн открытие 1' })).not.toBeInTheDocument();
+    // interval rows (selects + trash) are allowed to wrap on narrow screens
+    const row = screen
+      .getByRole('textbox', { name: 'Пн открытие 1' })
+      .closest('.mantine-Group-root') as HTMLElement;
+    expect(row.getAttribute('style') ?? '').not.toMatch(/--group-wrap:\s*nowrap/);
+  });
 });
 
 describe('HallEditPage', () => {
@@ -250,6 +265,31 @@ describe('LoginPage', () => {
     const inputs = await screen.findAllByRole('textbox');
     await user.type(inputs[0]!, '0000');
     expect(await screen.findByTestId('where')).toHaveTextContent('/admin/onboarding');
+  });
+
+  it('rejects an invalid phone on the client without calling the API', async () => {
+    const api = mockApi({ [`POST ${apiPaths.otpRequest}`]: () => ok({ ok: true, dev_code_hint: '0000' }) });
+    renderLogin('/admin/login');
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/Номер телефона/), '123');
+    await user.click(screen.getByRole('button', { name: 'Получить код' }));
+    expect(await screen.findByText('Неверный номер телефона')).toBeInTheDocument();
+    expect(api.callsTo('POST', apiPaths.otpRequest)).toHaveLength(0);
+  });
+
+  it('shows field details of a server VALIDATION_ERROR, not the bare title', async () => {
+    mockApi({
+      [`POST ${apiPaths.otpRequest}`]: () =>
+        apiError(400, 'VALIDATION_ERROR', 'Ошибка валидации', [
+          { path: '/phone', message: 'Номер не обслуживается' },
+        ]),
+    });
+    renderLogin('/admin/login');
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/Номер телефона/), '+79990000000');
+    await user.click(screen.getByRole('button', { name: 'Получить код' }));
+    expect(await screen.findByText('Номер не обслуживается')).toBeInTheDocument();
+    expect(screen.queryByText('Ошибка валидации')).not.toBeInTheDocument();
   });
 
   it('existing users go to the requested admin page, never to foreign URLs', async () => {

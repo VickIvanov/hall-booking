@@ -1,5 +1,5 @@
 import type { WebhookEventType, WebhookPayload } from '@hb/shared';
-import type { BookingEventData } from '../../lib/outbox';
+import type { BookingEventData } from '../bookings/events';
 import { toIso } from '../../lib/mappers';
 
 /** Minimal outbox row shape needed to build the outbound body. */

@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { IsoDateTime, LocalTime, LocalTimeEnd, Money, Percent, Uuid, Weekday } from './common';
+import {
+  IsoDateTime,
+  LocalTime,
+  LocalTimeEnd,
+  MAX_PRICE_PER_HOUR,
+  Money,
+  Percent,
+  PriceInput,
+  Uuid,
+  Weekday,
+} from './common';
 
 // ── Price rules: /api/v1/businesses/:bid/price-rules[/:id]
 // Hall-specific rule beats a general (hall_id = null) one; then higher priority wins.
@@ -27,7 +37,7 @@ const priceRuleFields = {
     .transform((w) => [...new Set(w)].sort((a, b) => a - b)),
   time_from: LocalTime,
   time_to: LocalTimeEnd,
-  price_per_hour: Money,
+  price_per_hour: PriceInput,
   priority: z.number().int().default(0),
 };
 export const CreatePriceRuleBody = z.object(priceRuleFields).refine((r) => r.time_to > r.time_from, {
@@ -43,7 +53,7 @@ export const UpdatePriceRuleBody = z
     weekdays: priceRuleFields.weekdays,
     time_from: LocalTime,
     time_to: LocalTimeEnd,
-    price_per_hour: Money,
+    price_per_hour: PriceInput,
     priority: z.number().int(),
   })
   .partial();
@@ -98,7 +108,7 @@ export type PromoCodeListResponse = z.infer<typeof PromoCodeListResponse>;
 const promoFields = z.object({
   code: PromoCodeString,
   percent: Percent.nullable().optional(),
-  amount: z.number().int().positive().nullable().optional(),
+  amount: z.number().int().positive().max(MAX_PRICE_PER_HOUR).nullable().optional(),
   valid_from: IsoDateTime.nullable().optional(),
   valid_to: IsoDateTime.nullable().optional(),
   max_uses: z.number().int().positive().nullable().optional(),

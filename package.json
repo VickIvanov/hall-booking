@@ -24,7 +24,9 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run test --workspaces --if-present",
-    "test:e2e": "playwright test -c e2e/playwright.config.ts"
+    "test:e2e": "playwright test -c e2e/playwright.config.ts",
+    "test:e2e:stack": "bash scripts/e2e-stack.sh",
+    "test:live": "npm run test:live -w @hb/backend"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

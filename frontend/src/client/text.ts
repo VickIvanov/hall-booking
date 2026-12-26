@@ -12,3 +12,7 @@ export function plural(n: number, forms: readonly [one: string, few: string, man
 }
 
 export const hoursLabel = (h: number) => `${h} ${plural(h, ['час', 'часа', 'часов'])}`;
+
+/** «Вторая локация, ул. 1» — location name and address when both exist. */
+export const locationLabel = (l: { name: string; address: string | null }) =>
+  l.address ? `${l.name}, ${l.address}` : l.name;

@@ -162,6 +162,35 @@ describe('client booking', () => {
     expect(outside.json().error.code).toBe('OUTSIDE_WORKING_HOURS');
   });
 
+  it('one client cannot fill a whole business: live future bookings per client are capped', async () => {
+    const { business, hall } = await setupBusiness(ctx);
+    const me = await client();
+    const max = ctx.config.CLIENT_MAX_ACTIVE_BOOKINGS;
+    const book = (i: number) => {
+      const date = new Date(Date.UTC(2030, 1, 1) + i * 86_400_000).toISOString().slice(0, 10);
+      return ctx.app.inject({
+        method: 'POST',
+        url: apiPaths.publicBookings(business.slug),
+        headers: me.headers,
+        payload: { hall_id: hall.id, starts_at: msk(date, '10:00'), ends_at: msk(date, '11:00') },
+      });
+    };
+    for (let i = 0; i < max; i += 1) expect((await book(i)).statusCode).toBe(201);
+    const over = await book(max);
+    expect(over.statusCode).toBe(422);
+    expect(over.json().error).toMatchObject({ code: 'BOOKING_LIMIT', details: { max_active_bookings: max } });
+    // Cancelling one frees a place; the admin is never limited.
+    const mine = await ctx.app.inject({ method: 'GET', url: apiPaths.myBookings, headers: me.headers });
+    const first = mine.json().items[0].id as string;
+    await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.myBookingCancel(first),
+      headers: me.headers,
+      payload: {},
+    });
+    expect((await book(max)).statusCode).toBe(201);
+  });
+
   it('saves the name for a user without one; asks for a name when missing', async () => {
     const { business, hall } = await setupBusiness(ctx);
     const anon = await client(null);

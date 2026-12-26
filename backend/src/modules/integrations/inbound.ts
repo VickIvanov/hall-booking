@@ -19,13 +19,15 @@ import {
   type InboundResultDto as InboundResult,
 } from '@hb/shared';
 import { verifySignature, WEBHOOK_HEADERS } from '@hb/shared/webhook-signature';
+import { sql } from 'kysely';
 import { type z } from 'zod';
 import type { Trx } from '../../db/index';
 import type { Booking } from '../../db/types';
 import { AppError, errors } from '../../lib/errors';
+import { zodValidationError } from '../../lib/error-handler';
 import { registerRawJsonParser } from '../../lib/raw-body';
 import { withTx } from '../../lib/tx';
-import { cancelBooking, changeBookingStatus, lockBooking, setPaymentStatus } from '../bookings/service';
+import { lockBooking, updateBooking } from '../bookings/service';
 
 type ParsedEvent = z.output<typeof InboundEventBody>;
 
@@ -44,7 +46,23 @@ async function findTarget(trx: Trx, businessId: string, ev: ParsedEvent): Promis
   return lockBooking(trx, businessId, found.id, { hallLock: true });
 }
 
-/** Applies the event; returns the 200 body. Throws AppError (4xx) for business outcomes. */
+/**
+ * Latest occurred_at of an inbound event already accepted (200) for the booking. Events of the external system can
+ * arrive out of order (retries, parallel delivery); an event older than this watermark must not overwrite the newer
+ * state it already reported.
+ */
+async function lastAppliedAt(trx: Trx, businessId: string, bookingId: string): Promise<Date | null> {
+  const row = await trx
+    .selectFrom('inbound_events')
+    .select(sql<Date | null>`max((payload->>'occurred_at')::timestamptz)`.as('at'))
+    .where('business_id', '=', businessId)
+    .where('booking_id', '=', bookingId)
+    .where('result_status', '=', 200)
+    .executeTakeFirst();
+  return row?.at ?? null;
+}
+
+/** Applies the event as ONE booking change (one version bump, one outbound event); returns the 200 body. */
 async function applyInbound(
   trx: Trx,
   businessId: string,
@@ -52,53 +70,45 @@ async function applyInbound(
   now: Date,
 ): Promise<InboundResult> {
   const target = await findTarget(trx, businessId, ev);
+  const result = (current: Booking, result: InboundResult['result']): InboundResult => ({
+    event_id: ev.event_id,
+    result,
+    booking_id: current.id,
+    status: current.status,
+    payment_status: current.payment_status,
+  });
+
+  const wantStatus = ev.type === 'booking.cancelled' ? 'cancelled' : ev.status;
+  // A cancelled booking cannot be revived from outside (the slot may be taken) → 409 INVALID_TRANSITION.
+  if (target.status === 'cancelled' && wantStatus !== undefined && wantStatus !== 'cancelled') {
+    throw errors.conflict('INVALID_TRANSITION', 'Отменённое бронирование нельзя вернуть', {
+      from: target.status,
+      to: wantStatus,
+    });
+  }
+  // Checked after the terminal-state rule: reviving a cancelled booking stays a 409 whatever its age.
+  const watermark = await lastAppliedAt(trx, businessId, target.id);
+  if (watermark && new Date(ev.occurred_at).getTime() < watermark.getTime()) return result(target, 'stale');
+
   const business = await trx
     .selectFrom('businesses')
     .select(['id', 'timezone'])
     .where('id', '=', businessId)
     .executeTakeFirstOrThrow();
-  const base = { business, bookingId: target.id, source: 'external' as const };
-  let current = target;
-
-  const wantStatus = ev.type === 'booking.cancelled' ? 'cancelled' : ev.status;
-  // A cancelled booking cannot be revived from outside (the slot may be taken) → 409 INVALID_TRANSITION.
-  if (current.status === 'cancelled' && wantStatus !== undefined && wantStatus !== 'cancelled') {
-    throw errors.conflict('INVALID_TRANSITION', 'Отменённое бронирование нельзя вернуть', {
-      from: current.status,
-      to: wantStatus,
-    });
-  }
-  if (ev.payment_status !== undefined && ev.payment_status !== current.payment_status) {
-    current = await setPaymentStatus(trx, { ...base, paymentStatus: ev.payment_status });
-  }
-  if (wantStatus !== undefined && wantStatus !== current.status) {
-    current =
-      wantStatus === 'cancelled'
-        ? await cancelBooking(trx, {
-            ...base,
-            reason: ev.reason ?? null,
-            cancelledBy: 'external',
-            now,
-          })
-        : await changeBookingStatus(trx, { ...base, status: wantStatus, now });
-  }
-  return {
-    event_id: ev.event_id,
-    result: current.version !== target.version ? 'applied' : 'noop',
-    booking_id: current.id,
-    status: current.status,
-    payment_status: current.payment_status,
-  };
-}
-
-function errorBody(err: AppError): ErrorResponse {
-  return {
-    error: {
-      code: err.code,
-      message: err.message,
-      ...(err.details !== undefined && { details: err.details }),
+  const current = await updateBooking(trx, {
+    business,
+    bookingId: target.id,
+    expectedVersion: undefined,
+    patch: {
+      ...(ev.payment_status !== undefined && { payment_status: ev.payment_status }),
+      ...(wantStatus === 'cancelled'
+        ? { cancel: { reason: ev.reason ?? null, cancelledBy: 'external' as const } }
+        : wantStatus !== undefined && { status: wantStatus }),
     },
-  };
+    source: 'external',
+    now,
+  });
+  return result(current, current.version !== target.version ? 'applied' : 'noop');
 }
 
 export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -146,7 +156,9 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
       }
       if (!endpoint.is_active) throw errors.forbidden('Интеграция отключена');
 
-      const ev = InboundEventBody.parse(req.body);
+      const parsed = InboundEventBody.safeParse(req.body);
+      if (!parsed.success) throw zodValidationError(parsed.error);
+      const ev = parsed.data;
 
       const outcome = await withTx(app.db, async (trx) => {
         const claimed = await trx
@@ -176,7 +188,7 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
         } catch (err) {
           if (!(err instanceof AppError) || err.statusCode >= 500) throw err;
           status = err.statusCode;
-          body = errorBody(err);
+          body = err.toBody();
         }
         await trx
           .updateTable('inbound_events')

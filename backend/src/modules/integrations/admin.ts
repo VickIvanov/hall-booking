@@ -22,10 +22,12 @@ import {
   WebhookDeliveryDetailDto,
   WebhookDeliveryDto,
 } from '@hb/shared';
+import { webhookUrlPolicy } from '../../config';
 import type { Db } from '../../db/index';
-import { getBusiness } from '../../lib/business-guard';
+import { getBusiness, ownerOnly } from '../../lib/business-guard';
 import { newApiKey, newWebhookSecret, sha256Hex } from '../../lib/crypto';
 import { errors } from '../../lib/errors';
+import { webhookUrlProblem } from '../../lib/url-guard';
 import { requireUser } from '../../lib/auth';
 import { toApiKeyDto, toDeliveryDto, toEndpointDto, toInboundEventDto } from './dto';
 import { buildWebhookPayload } from './payload';
@@ -68,7 +70,13 @@ function deliveriesQuery(db: Db, businessId: string) {
 }
 
 export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
-  const preHandler = app.requireBusiness;
+  // Secrets, API keys and outbound targets: owner only.
+  const preHandler = [app.requireBusiness, ownerOnly];
+  /** SSRF guard on create / update (the worker re-checks resolved addresses before every send). */
+  const assertUrlAllowed = (url: string) => {
+    const problem = webhookUrlProblem(url, webhookUrlPolicy(app.config));
+    if (problem) throw errors.validation(problem, [{ path: '/url', message: problem }]);
+  };
   const base = '/businesses/:bid/integrations';
 
   // ───────────── endpoints ─────────────
@@ -108,6 +116,7 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       },
     },
     async (req, reply) => {
+      assertUrlAllowed(req.body.url);
       const row = await app.db
         .insertInto('integration_endpoints')
         .values({
@@ -140,6 +149,7 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       const business = getBusiness(req);
       await loadEndpoint(app.db, business.id, req.params.id);
       const b = req.body;
+      if (b.url !== undefined) assertUrlAllowed(b.url);
       const set = {
         ...(b.name !== undefined && { name: b.name }),
         ...(b.url !== undefined && { url: b.url }),
@@ -282,7 +292,8 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: {
         tags,
         security,
-        summary: 'Повторить доставку сейчас (dead/failed/pending → pending)',
+        summary:
+          'Повторить доставку сейчас (dead/failed/pending → pending, счётчик попыток сброшен; в процессе → 409)',
         params: IdParams,
         response: { 200: WebhookDeliveryDto },
       },
@@ -296,13 +307,21 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
       if (current.status === 'delivered') {
         throw errors.conflict('INVALID_TRANSITION', 'Доставка уже выполнена', { status: current.status });
       }
-      await app.db
+      const now = app.clock.now();
+      // A fresh retry budget; marked as a replay (X-Webhook-Replay: 1): it may reach the consumer after newer events
+      // of the same booking, which consumers resolve by booking.version. Never while an attempt is in flight — a
+      // second concurrent send would race the first one's outcome.
+      const res = await app.db
         .updateTable('webhook_deliveries')
-        .set({ status: 'pending', next_attempt_at: app.clock.now() })
+        .set({ status: 'pending', next_attempt_at: now, attempts: 0, last_error: null, replay: true })
         .where('id', '=', current.id)
         .where('business_id', '=', business.id)
         .where('status', '!=', 'delivered')
-        .execute();
+        .where((eb) => eb.or([eb('locked_until', 'is', null), eb('locked_until', '<=', now)]))
+        .executeTakeFirst();
+      if (Number(res.numUpdatedRows) === 0) {
+        throw errors.conflict('IN_FLIGHT', 'Доставка сейчас выполняется, повторите позже');
+      }
       const row = await deliveriesQuery(app.db, business.id)
         .where('d.id', '=', current.id)
         .executeTakeFirstOrThrow();

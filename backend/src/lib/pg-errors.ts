@@ -39,6 +39,8 @@ export function mapPgError(err: unknown): AppError | null {
       return errors.notFound('Связанная запись не найдена');
     case '23514': // check_violation
       return errors.validation('Недопустимое значение', { constraint: err.constraint });
+    case '22003': // numeric_value_out_of_range (e.g. an int4 column overflow)
+      return errors.validation('Слишком большое значение');
     case '22P02': // invalid_text_representation (e.g. bad uuid)
     case '22007': // invalid_datetime_format
     case '22008': // datetime_field_overflow

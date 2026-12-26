@@ -240,3 +240,47 @@ describe('tenant isolation', () => {
     expect(locs.json().items.map((l: { id: string }) => l.id)).toEqual([A.location.id]);
   });
 });
+
+describe('member roles', () => {
+  it('an admin member runs the calendar but cannot touch settings, webhook secrets or API keys (owner only)', async () => {
+    const staff = await createUser(ctx.db);
+    await ctx.db
+      .insertInto('business_members')
+      .values({ business_id: A.business.id, user_id: staff.user.id, role: 'admin' })
+      .execute();
+    const bid = A.business.id;
+    const allowed = [
+      { method: 'GET' as const, url: apiPaths.halls(bid) },
+      {
+        method: 'GET' as const,
+        url: `${apiPaths.bookings(bid)}?from=2030-01-01T00:00:00Z&to=2030-01-02T00:00:00Z`,
+      },
+      { method: 'GET' as const, url: apiPaths.priceRules(bid) },
+    ];
+    for (const r of allowed) {
+      expect((await ctx.app.inject({ ...r, headers: staff.headers })).statusCode, r.url).toBe(200);
+    }
+    const ownerOnly = [
+      { method: 'GET' as const, url: apiPaths.endpoints(bid) },
+      {
+        method: 'POST' as const,
+        url: apiPaths.endpoints(bid),
+        payload: { name: 'x', url: 'https://x.example.com/' },
+      },
+      { method: 'GET' as const, url: apiPaths.apiKeys(bid) },
+      { method: 'POST' as const, url: apiPaths.apiKeys(bid), payload: { name: 'x' } },
+      { method: 'GET' as const, url: apiPaths.deliveries(bid) },
+      { method: 'PATCH' as const, url: apiPaths.business(bid), payload: { name: 'Захват' } },
+    ];
+    for (const r of ownerOnly) {
+      const res = await ctx.app.inject({ ...r, headers: staff.headers });
+      expect(res.statusCode, `${r.method} ${r.url}`).toBe(403);
+      expect(res.json().error.code).toBe('FORBIDDEN');
+    }
+    // The owner still has access.
+    expect(
+      (await ctx.app.inject({ method: 'GET', url: apiPaths.endpoints(bid), headers: userA.headers }))
+        .statusCode,
+    ).toBe(200);
+  });
+});
