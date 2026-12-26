@@ -1,14 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Alert, Grid, Group, Loader, Paper, Select, Stack, Text, TextInput } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
-import { useDebouncedValue } from '@mantine/hooks';
 import { minutesToHm, type HallDto, type QuoteBody } from '@hb/shared';
 import { errorMessage } from '../../api/client';
 import { todayIn } from '../../lib/format';
-import { useQuote } from '../api/bookings';
+import { useLiveQuote } from '../api/bookings';
 import { fromDateString, toDateString } from '../calendar/dayRange';
 import { formatDuration, localMinutesToIso, openRangesAcrossMidnight } from '../calendar/layout';
-import { PriceBreakdownView } from '../components/PriceBreakdownView';
+import { PriceBreakdownView, StaleQuote } from '../components/PriceBreakdownView';
 
 /**
  * «Калькулятор»: prices a hypothetical booking with the server engine (same code path as real bookings).
@@ -43,8 +42,7 @@ export function CalculatorTab({ bid, tz, halls }: { bid: string; tz: string; hal
         ...(promo.trim() ? { promo_code: promo.trim() } : {}),
       }
     : null;
-  const [debounced] = useDebouncedValue(body, 250);
-  const quote = useQuote(bid, debounced);
+  const { quote, stale } = useLiveQuote(bid, body, 250);
   const open = hall ? openRangesAcrossMidnight(hall, date) : [];
   const outside = hall && !open.some((o) => o.start <= start && start + duration <= o.end);
 
@@ -88,7 +86,7 @@ export function CalculatorTab({ bid, tz, halls }: { bid: string; tz: string; hal
               placeholder="Необязательно"
               value={promo}
               onChange={(e) => setPromo(e.currentTarget.value.toUpperCase())}
-              error={quote.data?.promo_error ?? undefined}
+              error={(!stale && quote.data?.promo_error) || undefined}
             />
           </Stack>
         </Paper>
@@ -101,19 +99,21 @@ export function CalculatorTab({ bid, tz, halls }: { bid: string; tz: string; hal
                 Расчёт: {minutesToHm(start)}–{minutesToHm((start + duration) % 1440)},{' '}
                 {formatDuration(duration)}
               </Text>
-              {quote.isFetching && <Loader size="xs" />}
+              {stale && <Loader size="xs" aria-label="Пересчитываем" data-testid="quote-loading" />}
             </Group>
             {outside && (
               <Alert color="yellow" p="xs">
                 Внимание: это время вне часов работы зала — забронировать его будет нельзя.
               </Alert>
             )}
-            {quote.error ? (
+            {quote.error && !stale ? (
               <Text c="red" size="sm">
                 {errorMessage(quote.error)}
               </Text>
             ) : quote.data ? (
-              <PriceBreakdownView breakdown={quote.data.breakdown} tz={tz} />
+              <StaleQuote stale={stale}>
+                <PriceBreakdownView breakdown={quote.data.breakdown} tz={tz} />
+              </StaleQuote>
             ) : (
               <Text c="dimmed" size="sm">
                 {hallId ? 'Считаем…' : 'Добавьте зал, чтобы посчитать стоимость'}

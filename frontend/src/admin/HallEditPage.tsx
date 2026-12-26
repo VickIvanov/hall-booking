@@ -225,9 +225,6 @@ function HallForm({
               Удалить
             </ConfirmButton>
           )}
-          <Button type="submit" loading={saving || checking}>
-            {hallId ? 'Сохранить' : 'Создать зал'}
-          </Button>
         </Group>
       </Group>
 
@@ -300,6 +297,7 @@ function HallForm({
               <NumberInput
                 label="Порядок сортировки"
                 description="Залы с меньшим числом показываются первыми"
+                placeholder="В конце списка"
                 allowDecimal={false}
                 {...form.getInputProps('sort_order')}
               />
@@ -332,6 +330,27 @@ function HallForm({
           </Paper>
         </Grid.Col>
       </Grid>
+
+      {/* Always reachable: the working-hours editor is long, the button stays at the bottom of the viewport. */}
+      <Paper
+        withBorder
+        shadow="sm"
+        p="sm"
+        mt="lg"
+        pos="sticky"
+        bottom={0}
+        style={{ zIndex: 10 }}
+        data-testid="hall-save-bar"
+      >
+        <Group justify="flex-end" gap="sm">
+          <Text size="xs" c="dimmed" visibleFrom="xs" style={{ flex: 1 }}>
+            {hallId ? 'Изменения применяются после сохранения' : 'Зал появится в списке после создания'}
+          </Text>
+          <Button type="submit" loading={saving || checking}>
+            {hallId ? 'Сохранить' : 'Создать зал'}
+          </Button>
+        </Group>
+      </Paper>
     </form>
   );
 }

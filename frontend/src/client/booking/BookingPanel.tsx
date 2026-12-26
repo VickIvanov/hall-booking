@@ -73,6 +73,8 @@ export function BookingPanel(props: BookingPanelProps) {
   });
   // Ignore a stale placeholder quote that belongs to a different time range.
   const currentQuote = quote.data && isSameRange(quote.data, range) ? quote.data : undefined;
+  // Same range, other inputs (a promo code was applied): the previous quote stays on screen, dimmed, until the new one.
+  const recalculating = quote.isPlaceholderData && currentQuote !== undefined;
 
   // A code the server rejected is never sent with the booking: the client would book at full price unknowingly.
   const quotedPromoError = promo && !quote.isPlaceholderData ? (currentQuote?.promo_error ?? null) : null;
@@ -164,7 +166,12 @@ export function BookingPanel(props: BookingPanelProps) {
       )}
 
       <Divider />
-      <PriceDetails quote={currentQuote} loading={quote.isFetching && !currentQuote} tz={tz} />
+      <PriceDetails
+        quote={currentQuote}
+        loading={quote.isFetching && !currentQuote}
+        recalculating={recalculating}
+        tz={tz}
+      />
       {quote.isError && !currentQuote && (
         <Text size="sm" c="red">
           Не удалось рассчитать стоимость: {errorMessage(quote.error)}
@@ -200,7 +207,13 @@ export function BookingPanel(props: BookingPanelProps) {
 
       <Group justify="space-between" align="baseline">
         <Text fw={600}>Итого</Text>
-        <Text fw={700} size="xl" data-testid="total">
+        <Text
+          fw={700}
+          size="xl"
+          data-testid="total"
+          aria-busy={recalculating}
+          style={{ opacity: recalculating ? 0.4 : 1 }}
+        >
           {total == null ? '—' : `${currentQuote ? '' : '≈ '}${formatRub(total)}`}
         </Text>
       </Group>
@@ -285,13 +298,29 @@ export function BookingPanel(props: BookingPanelProps) {
   );
 }
 
-function PriceDetails({ quote, loading, tz }: { quote?: QuoteResponse; loading: boolean; tz: string }) {
+function PriceDetails({
+  quote,
+  loading,
+  recalculating,
+  tz,
+}: {
+  quote?: QuoteResponse;
+  loading: boolean;
+  recalculating: boolean;
+  tz: string;
+}) {
   if (!quote) {
     return loading ? <Skeleton h={40} /> : null;
   }
   const { breakdown } = quote;
   return (
-    <Stack gap={4} data-testid="price-breakdown">
+    <Stack
+      gap={4}
+      data-testid="price-breakdown"
+      aria-busy={recalculating}
+      data-stale={recalculating || undefined}
+      style={{ opacity: recalculating ? 0.4 : 1, transition: 'opacity 120ms' }}
+    >
       {breakdown.lines.map((line) => (
         <Group key={line.starts_at} justify="space-between" wrap="nowrap" gap="xs">
           <Text size="sm" c="dimmed">

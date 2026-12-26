@@ -9,23 +9,24 @@ import {
   Group,
   Loader,
   SegmentedControl,
+  SimpleGrid,
   Stack,
   Text,
   Textarea,
   TextInput,
 } from '@mantine/core';
 import { IconArrowsMove, IconBan, IconCheck, IconPencil, IconRepeat } from '@tabler/icons-react';
-import { useDebouncedValue } from '@mantine/hooks';
 import type { BookingDto, HallDto, PaymentStatus, QuoteBody } from '@hb/shared';
 import { CANCELLED_BY_LABEL, PAYMENT_LABEL, SOURCE_LABEL, STATUS_COLOR, STATUS_LABEL } from './labels';
 import { errorMessage, isApiError } from '../../api/client';
-import { formatDate, formatDateTime, formatRub, formatTime } from '../../lib/format';
+import { formatDate, formatDateTime, formatRub, formatTime, todayIn } from '../../lib/format';
 import { dayjs } from '../../lib/dayjs';
-import { useBookingMutations, useQuote } from '../api/bookings';
+import { useBookingMutations, useLiveQuote } from '../api/bookings';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { notifyError, notifySuccess } from '../components/notify';
-import { PriceBreakdownView } from '../components/PriceBreakdownView';
+import { PriceBreakdownView, StaleQuote } from '../components/PriceBreakdownView';
 import { useNow } from '../lib/useNow';
+import { fromDateString } from './dayRange';
 import { formatDuration, isoToLocalMinutes, localMinutesToIso } from './layout';
 import { SlotPicker } from './SlotPicker';
 import { useSlotOptions, type SlotValue } from './slotOptions';
@@ -239,9 +240,12 @@ function BookingDetails({
               </Text>
             )}
           </Stack>
-          <Group grow>
+          {/* Full labels at any drawer width: «Подтвердить» on its own row, move / edit side by side (they used to
+              share one row with it and were clipped to «Подтверд» / «Перенест» at 1280 px). */}
+          <Stack gap="xs" data-testid="booking-actions">
             {booking.status === 'pending' && (
               <Button
+                fullWidth
                 leftSection={<IconCheck size={16} />}
                 color="teal"
                 onClick={confirm}
@@ -250,17 +254,19 @@ function BookingDetails({
                 Подтвердить
               </Button>
             )}
-            <Button
-              variant="light"
-              leftSection={<IconArrowsMove size={16} />}
-              onClick={() => setMode('move')}
-            >
-              Перенести
-            </Button>
-            <Button variant="light" leftSection={<IconPencil size={16} />} onClick={() => setMode('edit')}>
-              Изменить
-            </Button>
-          </Group>
+            <SimpleGrid cols={2} spacing="xs">
+              <Button
+                variant="light"
+                leftSection={<IconArrowsMove size={16} />}
+                onClick={() => setMode('move')}
+              >
+                Перенести
+              </Button>
+              <Button variant="light" leftSection={<IconPencil size={16} />} onClick={() => setMode('edit')}>
+                Изменить
+              </Button>
+            </SimpleGrid>
+          </Stack>
           <ConfirmButton
             color="red"
             variant="subtle"
@@ -386,8 +392,7 @@ function MoveForm({
           ...(promo && { promo_code: promo.code }),
         }
       : null;
-  const [debouncedQuote] = useDebouncedValue(quoteBody, 300);
-  const quote = useQuote(bid, debouncedQuote);
+  const { quote, stale } = useLiveQuote(bid, quoteBody);
   const quoteIsCurrent =
     quote.data !== undefined &&
     quoteBody !== null &&
@@ -418,6 +423,8 @@ function MoveForm({
         value={slot}
         onChange={setSlot}
         options={options}
+        // A booking can only be moved to today or later (the business's «today», not the browser's).
+        minDate={fromDateString(todayIn(tz, now))}
       />
       <Text size="xs" c="dimmed">
         При переносе стоимость пересчитывается по тарифам нового времени.
@@ -438,7 +445,7 @@ function MoveForm({
           )}
         </Text>
         <Group gap={6} wrap="nowrap">
-          {quote.isFetching && <Loader size="xs" />}
+          {stale && <Loader size="xs" aria-label="Пересчитываем" data-testid="quote-loading" />}
           <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
             было {formatRub(booking.total_price)}
           </Text>
@@ -463,7 +470,9 @@ function MoveForm({
         labelPosition="left"
       />
       <div data-testid="move-breakdown">
-        <PriceBreakdownView breakdown={newPrice ? newPrice.breakdown : booking.price_breakdown} tz={tz} />
+        <StaleQuote stale={stale && quoteBody !== null}>
+          <PriceBreakdownView breakdown={newPrice ? newPrice.breakdown : booking.price_breakdown} tz={tz} />
+        </StaleQuote>
       </div>
     </Stack>
   );

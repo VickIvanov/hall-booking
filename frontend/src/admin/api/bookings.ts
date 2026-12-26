@@ -14,6 +14,7 @@ import {
   type SeriesDto,
   type UpdatePaymentStatusBody,
 } from '@hb/shared';
+import { useDebouncedValue } from '@mantine/hooks';
 import { api } from '../../api/client';
 import { qk } from '../../api/queryKeys';
 import { adminKeys } from './keys';
@@ -42,6 +43,29 @@ export function useQuote(bid: string, body: QuoteBody | null) {
     retry: false,
     staleTime: 10_000,
   });
+}
+
+/**
+ * True while the quote on screen does not belong to the inputs on screen: the inputs changed and the debounce has
+ * not fired yet, or the request for them is still running (the previous quote is kept as placeholder data).
+ */
+export function isQuoteStale(
+  body: QuoteBody | null,
+  debounced: QuoteBody | null,
+  q: { isPlaceholderData: boolean; isFetching: boolean },
+): boolean {
+  if (body === null) return false;
+  return JSON.stringify(body) !== JSON.stringify(debounced) || q.isPlaceholderData || q.isFetching;
+}
+
+/**
+ * Debounced quote of the form's current inputs. `stale` drives the loading state: the caller shows a spinner and
+ * dims the previous breakdown instead of presenting it as the price of the new inputs.
+ */
+export function useLiveQuote(bid: string, body: QuoteBody | null, delayMs = 300) {
+  const [debounced] = useDebouncedValue(body, delayMs);
+  const quote = useQuote(bid, debounced);
+  return { quote, stale: isQuoteStale(body, debounced, quote) };
 }
 
 export function useSeries(bid: string, id: string | null) {

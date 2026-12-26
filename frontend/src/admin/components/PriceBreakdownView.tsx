@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Divider, Group, Stack, Text } from '@mantine/core';
 import type { PriceBreakdown } from '@hb/shared';
 import { formatRub, formatTime } from '../../lib/format';
@@ -61,5 +62,23 @@ export function PriceBreakdownView({ breakdown, tz }: { breakdown: PriceBreakdow
         </Text>
       </Group>
     </Stack>
+  );
+}
+
+/** Dims a quote that no longer matches the inputs (a new one is being calculated) and marks it busy for a11y. */
+export function StaleQuote({ stale, children }: { stale: boolean; children: ReactNode }) {
+  return (
+    <div
+      aria-busy={stale}
+      data-testid="quote-result"
+      data-stale={stale || undefined}
+      style={{
+        opacity: stale ? 0.4 : 1,
+        transition: 'opacity 120ms',
+        pointerEvents: stale ? 'none' : undefined,
+      }}
+    >
+      {children}
+    </div>
   );
 }

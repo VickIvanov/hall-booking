@@ -1,9 +1,8 @@
 import { Badge, Group, SimpleGrid, Stack, Text, UnstyledButton } from '@mantine/core';
 import { IconMapPin, IconRuler2, IconUsers } from '@tabler/icons-react';
 import type { HallAvailability, PublicBusinessDto, PublicHallDto } from '@hb/shared';
-import { formatRub } from '../../lib/format';
 import { locationLabel } from '../text';
-import { priceRange } from './slots';
+import { hallPriceLabel } from './slots';
 import classes from './booking.module.css';
 
 interface HallPickerProps {
@@ -14,9 +13,11 @@ interface HallPickerProps {
   onChange(hallId: string): void;
   /** Business locations; with more than one, every card says where the hall is. */
   locations?: PublicBusinessDto['locations'];
+  /** The selected day (YYYY-MM-DD): prices on the cards are that day's and say so. */
+  date: string;
 }
 
-export function HallPicker({ halls, availability, value, onChange, locations = [] }: HallPickerProps) {
+export function HallPicker({ halls, availability, value, onChange, locations = [], date }: HallPickerProps) {
   const showLocation = locations.length > 1;
   const locationOf = (hall: PublicHallDto) => locations.find((l) => l.id === hall.location_id);
   return (
@@ -24,6 +25,7 @@ export function HallPicker({ halls, availability, value, onChange, locations = [
       {halls.map((hall) => {
         const hallAvailability = availability?.get(hall.id);
         const location = showLocation ? locationOf(hall) : undefined;
+        const priceLabel = hallPriceLabel(hallAvailability, date);
         return (
           <UnstyledButton
             key={hall.id}
@@ -60,7 +62,15 @@ export function HallPicker({ halls, availability, value, onChange, locations = [
                     <Text size="xs">до {hall.capacity} чел.</Text>
                   </Group>
                 )}
-                <Text size="xs">{hallPriceLabel(hall, hallAvailability)}</Text>
+                {priceLabel && (
+                  <Text
+                    size="xs"
+                    data-testid="hall-price"
+                    title="Цена зависит от дня и времени — здесь выбранный день"
+                  >
+                    {priceLabel}
+                  </Text>
+                )}
               </Group>
               {hall.description && (
                 <Text size="xs" c="dimmed" lineClamp={2}>
@@ -95,11 +105,4 @@ function HallDayBadge({ availability }: { availability: HallAvailability | undef
       Есть время
     </Badge>
   );
-}
-
-function hallPriceLabel(hall: PublicHallDto, availability: HallAvailability | undefined): string {
-  const range = availability ? priceRange(availability.slots) : null;
-  if (!range) return `${formatRub(hall.base_price_per_hour)}/ч`;
-  if (range.min === range.max) return `${formatRub(range.min)}/ч`;
-  return `${formatRub(range.min)}–${formatRub(range.max)}/ч`;
 }

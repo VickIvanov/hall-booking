@@ -130,6 +130,25 @@ describe('halls CRUD', () => {
     expect(count).toHaveLength(0);
   });
 
+  it('a hall created without sort_order goes to the end of the list (max + 1, inactive halls count)', async () => {
+    const { u, bid } = await setup();
+    const mk = (body: object) => req('POST', apiPaths.halls(bid), u.headers, body).then((r) => r.json());
+    expect((await mk({ name: 'Первый' })).sort_order).toBe(0);
+    await mk({ name: 'Поставлен на 5', sort_order: 5 });
+    await mk({ name: 'Выключенный', sort_order: 7, is_active: false });
+    const last = await mk({ name: 'Новый' });
+    expect(last.sort_order).toBe(8);
+    const names = (await req('GET', `${apiPaths.halls(bid)}?include_inactive=true`, u.headers))
+      .json()
+      .items.map((h: { name: string }) => h.name);
+    expect(names.at(-1)).toBe('Новый');
+    // other businesses' halls do not affect the position
+    const other = await setup();
+    expect(
+      (await req('POST', apiPaths.halls(other.bid), other.u.headers, { name: 'Чужой' })).json().sort_order,
+    ).toBe(0);
+  });
+
   it('lists active halls ordered by sort_order, name; include_inactive and location filter', async () => {
     const { u, bid, locationId } = await setup();
     const other = (await req('POST', apiPaths.locations(bid), u.headers, { name: 'Второй адрес' })).json();
@@ -137,7 +156,7 @@ describe('halls CRUD', () => {
     const c = await mk({ name: 'В', sort_order: 1 });
     const a = await mk({ name: 'Б', sort_order: 0 });
     const b = await mk({ name: 'А', sort_order: 1, location_id: other.id });
-    const inactive = await mk({ name: 'Старый', is_active: false });
+    const inactive = await mk({ name: 'Старый', is_active: false, sort_order: 0 });
 
     const ids = async (qs = '') =>
       (await req('GET', `${apiPaths.halls(bid)}${qs}`, u.headers))

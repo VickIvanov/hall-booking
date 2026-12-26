@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyHallForm, formToCreateBody, hallToForm, validateHallForm } from './hallForm';
+import { emptyHallForm, formToCreateBody, formToUpdateBody, hallToForm, validateHallForm } from './hallForm';
 import { hall, LOC } from '../test/fixtures';
 
 describe('hall form', () => {
@@ -27,6 +27,10 @@ describe('hall form', () => {
       min_duration_min: 60,
       slot_step_min: 30,
     });
+    // no position given → the server appends the new hall (max + 1); an explicit one is sent
+    expect(body).not.toHaveProperty('sort_order');
+    expect(formToCreateBody({ ...emptyHallForm(LOC), name: 'З', sort_order: 2 }).sort_order).toBe(2);
+    expect(formToUpdateBody({ ...emptyHallForm(LOC), name: 'З' }).sort_order).toBe(0);
   });
 
   it('round-trips a hall DTO', () => {

@@ -28,7 +28,8 @@ export function emptyHallForm(defaultLocationId: string | null): HallFormValues 
     min_duration_min: 60,
     slot_step_min: 30,
     is_active: true,
-    sort_order: 0,
+    // Empty = the server puts the new hall at the end of the list.
+    sort_order: '',
   };
 }
 
@@ -76,14 +77,21 @@ function common(v: HallFormValues) {
     min_duration_min: v.min_duration_min === '' ? 60 : v.min_duration_min,
     slot_step_min: v.slot_step_min,
     is_active: v.is_active,
-    sort_order: v.sort_order === '' ? 0 : v.sort_order,
   };
 }
 
 export function formToCreateBody(v: HallFormValues): CreateHallBody {
-  return { ...common(v), ...(v.location_id ? { location_id: v.location_id } : {}) };
+  return {
+    ...common(v),
+    ...(v.sort_order !== '' ? { sort_order: v.sort_order } : {}),
+    ...(v.location_id ? { location_id: v.location_id } : {}),
+  };
 }
 
 export function formToUpdateBody(v: HallFormValues): UpdateHallBody {
-  return { ...common(v), ...(v.location_id ? { location_id: v.location_id } : {}) };
+  return {
+    ...common(v),
+    sort_order: v.sort_order === '' ? 0 : v.sort_order,
+    ...(v.location_id ? { location_id: v.location_id } : {}),
+  };
 }

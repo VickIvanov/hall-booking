@@ -47,7 +47,7 @@ describe('DayGrid with cancelled bookings shown', () => {
     const strips = within(col).getAllByTestId('cancelled-block');
     expect(strips).toHaveLength(2);
     for (const strip of strips) {
-      expect(strip.style.width).toBe('12px');
+      expect(strip.style.width).toBe('18px');
       expect(strip.style.right).not.toBe('');
       expect(strip.style.left).toBe(''); // never stretched over the cell
     }
@@ -55,7 +55,10 @@ describe('DayGrid with cancelled bookings shown', () => {
     const blocks = within(col).getAllByTestId('booking-block');
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toHaveAccessibleName(/Мария/);
-    expect(blocks[0]!.style.width).toMatch(/1 \* \(100% - 16px\)|\(100% - 16px\) \/ 1/); // one lane, strip space kept
+    expect(blocks[0]!.style.width).toMatch(/1 \* \(100% - 22px\)|\(100% - 22px\) \/ 1/); // one lane, strip space kept
+    // free cells keep their «+ 20:00» clear of the strips
+    const free = within(col).getByRole('button', { name: 'Забронировать Большой зал в 20:00' });
+    expect(free.style.paddingRight).toBe('22px');
 
     const user = userEvent.setup();
     await user.click(within(col).getByRole('button', { name: 'Забронировать Большой зал в 20:00' }));

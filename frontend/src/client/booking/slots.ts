@@ -8,7 +8,9 @@
  * Selection is stored by start instant + slot count (not by index) so it survives availability refetches;
  * `resolveSelection` re-validates it against fresh data and drops it if it is no longer bookable.
  */
-import type { AvailabilitySlot } from '@hb/shared';
+import type { AvailabilitySlot, HallAvailability } from '@hb/shared';
+import { dayjs } from '../../lib/dayjs';
+import { formatRub } from '../../lib/format';
 
 export interface Selection {
   /** UTC ISO start of the first selected slot. */
@@ -258,4 +260,21 @@ export function formatDuration(minutes: number): string {
   if (h && m) return `${h} ч ${m} мин`;
   if (h) return `${h} ч`;
   return `${m} мин`;
+}
+
+/**
+ * «1 200–2 000 ₽/ч на сб, 27 дек.»: the price range of the selected day, labelled with that day — tariffs differ by
+ * weekday and time, so a bare number next to the hall would read as its price in general. Free slots first; a fully
+ * booked day still shows its prices. Null while loading or when the hall is closed that day.
+ */
+export function hallPriceLabel(availability: HallAvailability | undefined, date: string): string | null {
+  if (!availability) return null;
+  const range =
+    priceRange(availability.slots) ?? priceRange(availability.slots.map((s) => ({ ...s, available: true })));
+  if (!range) return null;
+  const price =
+    range.min === range.max
+      ? formatRub(range.min)
+      : `${formatRub(range.min).replace(/\s*₽$/, '')}–${formatRub(range.max)}`;
+  return `${price}/ч на ${dayjs(date).format('dd, D MMM')}`;
 }

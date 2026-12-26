@@ -3,6 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router-dom';
 import { apiPaths, type BookingDto } from '@hb/shared';
+import { dayjs } from '../../lib/dayjs';
 import { renderWithProviders } from '../../test/render';
 import { CalendarPage } from '../CalendarPage';
 import { apiError, mockApi, ok } from '../test/mockApi';
@@ -24,7 +25,14 @@ function setup(
     [`GET ${apiPaths.bookings(BID)}`]: () => ok({ items: bookings }),
     [`POST ${apiPaths.adminQuote(BID)}`]: (req) => {
       const b = req.body as { hall_id: string; starts_at: string; ends_at: string };
-      return ok({ ...b, duration_min: 60, breakdown: breakdown(150_000), total: 150_000, promo_error: null });
+      return ok({
+        ...b,
+        duration_min: 60,
+        breakdown: breakdown(150_000),
+        total: 150_000,
+        promo_error: null,
+        promo_error_reason: null,
+      });
     },
     ...overrides,
   });
@@ -197,6 +205,7 @@ describe('CalendarPage', () => {
           breakdown: breakdown(450_000),
           total: 450_000,
           promo_error: null,
+          promo_error_reason: null,
         });
       },
     });
@@ -216,6 +225,55 @@ describe('CalendarPage', () => {
     // the breakdown below shows the new price, not the stale one
     expect(within(drawer).getByTestId('move-breakdown')).toHaveTextContent(/4\s500/);
     expect(within(drawer).getByTestId('move-breakdown')).not.toHaveTextContent(/3\s000/);
+  });
+
+  it('move form: the date picker does not offer days before today (business timezone)', async () => {
+    const today = dayjs().tz('Europe/Moscow');
+    const date = today.format('YYYY-MM-DD');
+    // A booking today at 23:00–23:30 Moscow time, so «Перенести» opens on the current month.
+    const b = booking({
+      client_name: 'Сегодня',
+      starts_at: dayjs.tz(`${date} 23:00`, 'Europe/Moscow').toISOString(),
+      ends_at: dayjs.tz(`${date} 23:30`, 'Europe/Moscow').toISOString(),
+    });
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.locations(BID)}`]: () =>
+        ok({ items: [{ id: LOC, name: 'Основная', address: null, halls_count: 1 }] }),
+      [`GET ${apiPaths.bookings(BID)}`]: () => ok({ items: [b] }),
+      [`POST ${apiPaths.adminQuote(BID)}`]: (req) =>
+        ok({
+          ...(req.body as object),
+          duration_min: 30,
+          breakdown: breakdown(75_000),
+          total: 75_000,
+          promo_error: null,
+          promo_error_reason: null,
+        }),
+    });
+    renderWithProviders(
+      <Routes>
+        <Route path="/admin/:bid/calendar" element={<CalendarPage />} />
+      </Routes>,
+      { route: `/admin/${BID}/calendar?date=${date}` },
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Сегодня, 23:00–23:30/ }));
+    const drawer = await screen.findByRole('dialog');
+    await user.click(within(drawer).getByRole('button', { name: 'Перенести' }));
+    // the move form's date field (its button shows the selected date)
+    await user.click(within(drawer).getByText(today.format('dd, D MMMM YYYY')));
+    const days = await waitFor(() => {
+      const found = [...document.querySelectorAll<HTMLButtonElement>('.mantine-DatePickerInput-day')];
+      expect(found.length).toBeGreaterThan(27);
+      return found;
+    });
+    const inMonth = (n: number) =>
+      days.find((el) => el.textContent === String(n) && !el.hasAttribute('data-outside'))!;
+    expect(inMonth(today.date())).not.toBeDisabled();
+    if (today.date() > 1) expect(inMonth(today.date() - 1)).toBeDisabled();
+    if (today.date() < today.daysInMonth()) expect(inMonth(today.date() + 1)).not.toBeDisabled();
   });
 
   it('cancel asks for confirmation and sends reason + version', async () => {

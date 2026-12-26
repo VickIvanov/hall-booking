@@ -109,14 +109,17 @@ describe('BusinessPage /b/:slug', () => {
     mockApi(baseRoutes());
     renderPage();
     expect(await screen.findByRole('heading', { name: 'Студия Тест' })).toBeInTheDocument();
-    expect(screen.getByText('ул. Тестовая, 1')).toBeInTheDocument();
+    expect(screen.getByTestId('business-location')).toHaveTextContent('ул. Тестовая, 1');
     expect(screen.getByText(/не позднее чем за 24 часа до начала/)).toBeInTheDocument();
 
     const halls = screen.getByRole('radiogroup', { name: 'Зал' });
     expect(within(halls).getByRole('radio', { name: /Большой зал/ })).toHaveAttribute('aria-checked', 'true');
     expect(await within(halls).findByText('Есть время')).toBeInTheDocument();
     expect(within(halls).getByText('Закрыто')).toBeInTheDocument();
-    expect(within(halls).getByText(`${formatRub(150000)}/ч`)).toBeInTheDocument();
+    // the selected day's price, labelled with that day (tariffs differ by weekday); a closed hall shows none
+    const prices = within(halls).getAllByTestId('hall-price');
+    expect(prices).toHaveLength(1);
+    expect(prices[0]).toHaveTextContent(`${formatRub(150000)}/ч на вт, 15 янв.`);
 
     expect(await slot('09:00')).toBeEnabled();
     expect(await slot('11:00')).toBeDisabled();

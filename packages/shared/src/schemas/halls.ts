@@ -66,7 +66,8 @@ export const CreateHallBody = z.object({
   min_duration_min: z.number().int().min(5).max(1440).default(60),
   slot_step_min: SlotStep.default(30),
   is_active: z.boolean().default(true),
-  sort_order: z.number().int().default(0),
+  /** Position in the list; omitted → after every existing hall of the business (max + 1, or 0 for the first). */
+  sort_order: z.number().int().optional(),
   /** Optional initial working hours (same semantics as PUT working-hours). */
   working_hours: WorkingHours.optional(),
 });

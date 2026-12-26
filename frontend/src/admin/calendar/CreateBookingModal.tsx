@@ -18,14 +18,14 @@ import {
   Textarea,
   TextInput,
 } from '@mantine/core';
-import { useDebouncedValue } from '@mantine/hooks';
 import type { HallDto, QuoteBody, SeriesConflict } from '@hb/shared';
 import { errorMessage, isApiError } from '../../api/client';
-import { formatDateTime } from '../../lib/format';
-import { useBookingMutations, useQuote } from '../api/bookings';
+import { formatDateTime, todayIn } from '../../lib/format';
+import { useBookingMutations, useLiveQuote } from '../api/bookings';
 import { notifySuccess } from '../components/notify';
-import { PriceBreakdownView } from '../components/PriceBreakdownView';
+import { PriceBreakdownView, StaleQuote } from '../components/PriceBreakdownView';
 import { useNow } from '../lib/useNow';
+import { fromDateString } from './dayRange';
 import { localMinutesToIso } from './layout';
 import { SlotPicker } from './SlotPicker';
 import { useSlotOptions, type SlotValue } from './slotOptions';
@@ -102,8 +102,7 @@ function CreateBookingForm({
     slotValue.hallId && times && !options.problem
       ? { hall_id: slotValue.hallId, ...times, ...(promo.trim() ? { promo_code: promo.trim() } : {}) }
       : null;
-  const [debouncedQuote] = useDebouncedValue(quoteBody, 300);
-  const quote = useQuote(bid, debouncedQuote);
+  const { quote, stale } = useLiveQuote(bid, quoteBody);
 
   const phoneErr = touched ? phoneError(phone) : null;
   const nameErr = touched && !name.trim() ? 'Укажите имя клиента' : null;
@@ -168,7 +167,14 @@ function CreateBookingForm({
       <Grid gutter="lg">
         <Grid.Col span={{ base: 12, sm: 7 }}>
           <Stack gap="sm">
-            <SlotPicker halls={halls} value={slotValue} onChange={setSlot} options={options} />
+            <SlotPicker
+              halls={halls}
+              value={slotValue}
+              onChange={setSlot}
+              options={options}
+              // Past days have no bookable time (slot options drop past starts) — do not offer them at all.
+              minDate={fromDateString(todayIn(tz, now))}
+            />
             <Divider label="Клиент" labelPosition="left" />
             <Group grow align="flex-start">
               <TextInput
@@ -254,7 +260,7 @@ function CreateBookingForm({
             <Stack gap="sm">
               <Group justify="space-between">
                 <Text fw={600}>Стоимость</Text>
-                {quote.isFetching && <Loader size="xs" />}
+                {stale && <Loader size="xs" aria-label="Пересчитываем" data-testid="quote-loading" />}
               </Group>
               {!repeat && (
                 <TextInput
@@ -262,7 +268,7 @@ function CreateBookingForm({
                   placeholder="Необязательно"
                   value={promo}
                   onChange={(e) => setPromo(e.currentTarget.value.toUpperCase())}
-                  error={quote.data?.promo_error ?? undefined}
+                  error={(!stale && quote.data?.promo_error) || undefined}
                   size="sm"
                 />
               )}
@@ -270,12 +276,14 @@ function CreateBookingForm({
                 <Text size="sm" c="dimmed">
                   Выберите зал, время и длительность — цена посчитается автоматически
                 </Text>
-              ) : quote.error ? (
+              ) : quote.error && !stale ? (
                 <Text size="sm" c="red">
                   {errorMessage(quote.error)}
                 </Text>
               ) : quote.data ? (
-                <PriceBreakdownView breakdown={quote.data.breakdown} tz={tz} />
+                <StaleQuote stale={stale}>
+                  <PriceBreakdownView breakdown={quote.data.breakdown} tz={tz} />
+                </StaleQuote>
               ) : (
                 <Text size="sm" c="dimmed">
                   Считаем…

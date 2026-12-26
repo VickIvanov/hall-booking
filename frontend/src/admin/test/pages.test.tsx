@@ -45,6 +45,8 @@ describe('OnboardingPage', () => {
     await user.click(screen.getByRole('button', { name: 'Далее' }));
     expect(await screen.findByText('Введите название')).toBeInTheDocument();
     await user.type(screen.getByLabelText(/Название студии/), 'Пируэт');
+    // the error goes away as soon as the user types, not on the next «Далее»
+    expect(screen.queryByText('Введите название')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Далее' }));
 
     // step 2: halls
@@ -244,6 +246,10 @@ describe('HallEditPage', () => {
     });
     const user = userEvent.setup();
     renderHall('new');
+    // the submit button lives in the sticky bar at the bottom of the page
+    const saveBar = await screen.findByTestId('hall-save-bar');
+    expect(saveBar).toHaveStyle({ position: 'sticky' });
+    expect(within(saveBar).getByRole('button', { name: 'Создать зал' })).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: 'Создать зал' }));
     expect(await screen.findByText('Укажите название зала')).toBeInTheDocument();
     expect(api.callsTo('POST', apiPaths.halls(BID))).toHaveLength(0);

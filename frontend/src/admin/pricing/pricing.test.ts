@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isQuoteStale } from '../api/bookings';
 import type { PriceRuleDto, PromoCodeDto } from '@hb/shared';
 import { emptyRuleForm, formatWeekdays, formToRuleBody, validateRuleForm } from './ruleForm';
 import { rateMatrix, winningRule } from './rateMatrix';
@@ -162,5 +163,21 @@ describe('discount & promo forms', () => {
     const back = promoToForm(dto, 'Europe/Moscow');
     expect(back.valid_from).toBe('2030-01-01');
     expect(back.valid_to).toBe('2030-01-31');
+  });
+});
+
+describe('isQuoteStale (calculator / booking forms loading state)', () => {
+  const body = { hall_id: 'h', starts_at: '2030-01-01T10:00:00Z', ends_at: '2030-01-01T12:00:00Z' };
+  const idle = { isPlaceholderData: false, isFetching: false };
+
+  it('stale while the debounce has not caught up or the request for the new inputs runs', () => {
+    expect(isQuoteStale(body, { ...body }, idle)).toBe(false);
+    expect(isQuoteStale({ ...body, promo_code: 'X' }, body, idle)).toBe(true); // debounce pending
+    expect(isQuoteStale(body, body, { isPlaceholderData: true, isFetching: true })).toBe(true); // old quote shown
+    expect(isQuoteStale(body, body, { isPlaceholderData: false, isFetching: true })).toBe(true);
+  });
+
+  it('no inputs → nothing to wait for', () => {
+    expect(isQuoteStale(null, body, { isPlaceholderData: true, isFetching: true })).toBe(false);
   });
 });

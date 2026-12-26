@@ -43,7 +43,7 @@ import {
 } from './booking/slots';
 import classes from './booking/booking.module.css';
 import { CancelPolicyText } from './CancelPolicyText';
-import { locationLabel } from './text';
+import { businessLocationLine, locationLabel } from './text';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const AVAILABILITY_REFRESH_MS = 60_000;
@@ -246,6 +246,7 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
               value={hall?.id ?? null}
               onChange={(id) => updateParams({ hall: id })}
               locations={business.locations}
+              date={date}
             />
           </Section>
           <Section title="Дата">
@@ -353,22 +354,18 @@ function BookingFlow({ business }: { business: PublicBusinessDto }) {
 }
 
 function BusinessHeader({ business }: { business: PublicBusinessDto }) {
+  const locationLine = businessLocationLine(business.locations);
   return (
     <Stack gap={4}>
       <Title order={1} fz={{ base: 26, sm: 32 }}>
         {business.name}
       </Title>
-      {business.locations
-        .filter((l) => l.address)
-        .map((l) => (
-          <Group key={l.id} gap={4} c="dimmed" wrap="nowrap">
-            <IconMapPin size={14} style={{ flexShrink: 0 }} />
-            <Text size="sm">
-              {business.locations.length > 1 ? `${l.name}: ` : ''}
-              {l.address}
-            </Text>
-          </Group>
-        ))}
+      {locationLine && (
+        <Group gap={4} c="dimmed" wrap="nowrap" data-testid="business-location">
+          <IconMapPin size={14} style={{ flexShrink: 0 }} />
+          <Text size="sm">{locationLine}</Text>
+        </Group>
+      )}
       <Text size="xs" c="dimmed">
         <CancelPolicyText hours={business.cancel_policy_hours} />
       </Text>

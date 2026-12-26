@@ -179,7 +179,11 @@ export function OnboardingPage() {
                   label="Название студии или бизнеса"
                   placeholder="Например, Студия танца «Пируэт»"
                   value={name}
-                  onChange={(e) => setName(e.currentTarget.value)}
+                  onChange={(e) => {
+                    setName(e.currentTarget.value);
+                    // The error is about the value the user is now fixing — clear it as they type (re-checked on «Далее»).
+                    if (bizErrors.name) setBizErrors((prev) => ({ ...prev, name: undefined }));
+                  }}
                   error={bizErrors.name}
                   data-autofocus
                   required

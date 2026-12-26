@@ -1,3 +1,4 @@
+import { sql } from 'kysely';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
@@ -124,9 +125,19 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
           if (!first) throw errors.unprocessable('UNPROCESSABLE', 'Сначала создайте локацию');
           locationId = first.id;
         }
+        // A new hall goes to the end of the list unless a position is given.
+        const sortOrder =
+          fields.sort_order ??
+          (
+            await trx
+              .selectFrom('halls')
+              .select(sql<number>`coalesce(max(sort_order) + 1, 0)::int`.as('next'))
+              .where('business_id', '=', business.id)
+              .executeTakeFirstOrThrow()
+          ).next;
         const hall = await trx
           .insertInto('halls')
-          .values({ ...fields, business_id: business.id, location_id: locationId })
+          .values({ ...fields, sort_order: sortOrder, business_id: business.id, location_id: locationId })
           .returningAll()
           .executeTakeFirstOrThrow();
         const intervals = working_hours ? await replaceWorkingHours(trx, hall.id, working_hours) : [];

@@ -12,7 +12,7 @@ export const formatDateTime = (iso: string, tz: string) => dayjs(iso).tz(tz).for
 export const localToIso = (date: string, time: string, tz: string) =>
   dayjs.tz(`${date} ${time}`, 'YYYY-MM-DD HH:mm', tz).toISOString();
 /** Today's local date in tz, "YYYY-MM-DD". */
-export const todayIn = (tz: string) => dayjs().tz(tz).format('YYYY-MM-DD');
+export const todayIn = (tz: string, now: Date = new Date()) => dayjs(now).tz(tz).format('YYYY-MM-DD');
 
 export const WEEKDAYS_SHORT = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'] as const;
 /** ISO weekday 1..7 → «Пн».. */

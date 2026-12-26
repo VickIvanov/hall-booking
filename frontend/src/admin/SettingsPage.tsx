@@ -73,6 +73,7 @@ function BusinessForm({ business }: { business: BusinessDto }) {
   const [timezone, setTimezone] = useState(business.timezone);
   const [policy, setPolicy] = useState<number | string>(business.cancel_policy_hours);
   const [slugError, setSlugError] = useState<string | null>(null);
+  const [nameTouched, setNameTouched] = useState(false);
 
   const [debouncedSlug] = useDebouncedValue(slug.trim().toLowerCase(), 400);
   const slugChanged = debouncedSlug !== business.slug;
@@ -96,6 +97,7 @@ function BusinessForm({ business }: { business: BusinessDto }) {
 
   const save = (e: FormEvent) => {
     e.preventDefault();
+    if (!name.trim()) setNameTouched(true);
     if (!name.trim() || slugFormatError || slugTaken) return;
     update.mutate(
       {
@@ -122,7 +124,8 @@ function BusinessForm({ business }: { business: BusinessDto }) {
             label="Название"
             value={name}
             onChange={(e) => setName(e.currentTarget.value)}
-            error={!name.trim() && 'Укажите название'}
+            onBlur={() => setNameTouched(true)}
+            error={nameTouched && !name.trim() && 'Укажите название'}
             required
           />
           <TextInput
@@ -183,7 +186,13 @@ function BusinessForm({ business }: { business: BusinessDto }) {
 function Locations({ bid }: { bid: string }) {
   const locations = useLocations(bid);
   const m = useLocationMutations(bid);
-  const [editing, setEditing] = useState<{ id: string | null; name: string; address: string } | null>(null);
+  // `touched`: the name was left (blur) or the form submitted — only then an empty name is an error.
+  const [editing, setEditing] = useState<{
+    id: string | null;
+    name: string;
+    address: string;
+    touched?: boolean;
+  } | null>(null);
   const items = locations.data ?? [];
 
   const remove = (l: LocationDto) =>
@@ -199,7 +208,11 @@ function Locations({ bid }: { bid: string }) {
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!editing || !editing.name.trim()) return;
+    if (!editing) return;
+    if (!editing.name.trim()) {
+      setEditing({ ...editing, touched: true });
+      return;
+    }
     const body = { name: editing.name.trim(), address: editing.address.trim() || null };
     const onSuccess = () => {
       notifySuccess('Локация сохранена');
@@ -307,7 +320,8 @@ function Locations({ bid }: { bid: string }) {
                   const name = e.currentTarget.value;
                   setEditing((s) => s && { ...s, name });
                 }}
-                error={!editing.name.trim() && 'Укажите название'}
+                onBlur={() => setEditing((s) => s && { ...s, touched: true })}
+                error={editing.touched && !editing.name.trim() && 'Укажите название'}
                 data-autofocus
                 required
               />

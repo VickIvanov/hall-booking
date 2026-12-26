@@ -8,6 +8,7 @@ import {
   estimatePrice,
   formatDuration,
   freeRunLength,
+  hallPriceLabel,
   ignoredTapReason,
   minSlots,
   nightContinuation,
@@ -275,5 +276,36 @@ describe('ignoredTapReason', () => {
     expect(ignoredTapReason(SLOTS, null, idx('11:00'), RULES)).toBeNull(); // unavailable: disabled anyway
     // Extending a selection to the tail slot works → nothing to explain
     expect(ignoredTapReason(SLOTS, { start: at('10:00'), count: 2 }, idx('10:30'), RULES)).toBeNull();
+  });
+});
+
+describe('hallPriceLabel', () => {
+  const day = (prices: number[], available = true) => ({
+    hall_id: 'h',
+    open: prices.length ? [{ start: '09:00', end: '12:00' }] : [],
+    busy: [],
+    slots: prices.map((price_per_hour, i) => ({
+      starts_at: at(`${String(9 + i).padStart(2, '0')}:00`),
+      ends_at: at(`${String(10 + i).padStart(2, '0')}:00`),
+      available,
+      price_per_hour,
+    })),
+  });
+  const norm = (s: string | null) => s?.replace(/\s/g, ' ');
+
+  it('says which day the price is for (a range when the day has several tariffs)', () => {
+    // 2030-01-19 is a Saturday
+    expect(norm(hallPriceLabel(day([120_000]) as never, '2030-01-19'))).toBe('1 200 ₽/ч на сб, 19 янв.');
+    expect(norm(hallPriceLabel(day([200_000, 300_000]) as never, '2030-01-15'))).toBe(
+      '2 000–3 000 ₽/ч на вт, 15 янв.',
+    );
+  });
+
+  it('a fully booked day still shows its prices; closed or loading → nothing', () => {
+    expect(norm(hallPriceLabel(day([150_000], false) as never, '2030-01-15'))).toBe(
+      '1 500 ₽/ч на вт, 15 янв.',
+    );
+    expect(hallPriceLabel(day([]) as never, '2030-01-15')).toBeNull();
+    expect(hallPriceLabel(undefined, '2030-01-15')).toBeNull();
   });
 });
