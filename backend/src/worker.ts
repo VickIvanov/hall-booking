@@ -167,12 +167,26 @@ export function createWorker(deps: WorkerDeps): Worker {
   };
 }
 
+/**
+ * Single-container deployments (RUN_WORKER_IN_PROCESS=1, e.g. the Render free plan): the API process runs the worker
+ * on its own DB pool and stops it on close. Returns the started worker, or null when the flag is off (the worker runs as
+ * a separate process — docker compose). Safe next to separate workers: claims use FOR UPDATE SKIP LOCKED.
+ */
+export function startInProcessWorker(deps: Omit<WorkerDeps, 'config'> & { config: Config }): Worker | null {
+  if (!deps.config.RUN_WORKER_IN_PROCESS) return null;
+  const worker = createWorker(deps);
+  worker.start();
+  deps.logger.info('webhook worker started in-process');
+  return worker;
+}
+
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const config = loadConfig();
   const logger = pino({ level: config.LOG_LEVEL, name: 'worker' });
   const db = createDb(config.DATABASE_URL, {
     max: 5,
+    ssl: config.DATABASE_SSL,
     statementTimeoutMs: config.DB_STATEMENT_TIMEOUT_MS,
     idleInTransactionTimeoutMs: config.DB_IDLE_IN_TX_TIMEOUT_MS,
     onIdleError: (err) => logger.warn({ err }, 'idle Postgres connection lost; the pool replaces it'),

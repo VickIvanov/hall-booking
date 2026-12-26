@@ -14,6 +14,9 @@
  *                                   booking, else the active link
  *  Links: one mock CRM can serve several hall-booking endpoints (e.g. the seeded demo business and a business a
  *  reviewer registers): a webhook is accepted when any known secret verifies it.
+ *  With `basePath` (MOCK_CRM_BASE_PATH, e.g. /crm) every route above lives under that prefix (/crm/, /crm/api/state,
+ *  /crm/webhooks/hall-booking, /crm/health) and the UI calls its API under it — for a deployment where one public
+ *  origin routes /crm/ to the mock (the single-container Render image). GET /crm redirects to /crm/.
  *  With `adminPassword` set (MOCK_CRM_ADMIN_PASSWORD), the UI and /api/* require HTTP Basic auth (any user name);
  *  the webhook receiver stays open — it authenticates every request by its HMAC signature.
  */
@@ -42,6 +45,18 @@ export interface MockCrmOptions {
    * re-seed, rotated secret) and becomes active only while the user has not chosen another link via POST /api/config.
    */
   linkSource?: () => Promise<Partial<MockConfig> | null>;
+  /** Path prefix of every route and of the UI's API calls, e.g. '/crm' (default '' = served at the root). */
+  basePath?: string;
+}
+
+/** '' or '/a/b' (leading slash, no trailing slash); refuses anything that is not a plain path. */
+export function normalizeBasePath(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (trimmed === '') return '';
+  const p = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const plain = /^(\/[A-Za-z0-9._~-]+)+$/.test(p) && !p.split('/').some((seg) => /^\.+$/.test(seg));
+  if (!plain) throw new Error(`Invalid mock CRM base path: ${raw}`);
+  return p;
 }
 
 export type MockCrm = FastifyInstance & { state: MockState };
@@ -83,6 +98,7 @@ function firstHeader(value: string | string[] | undefined): string | undefined {
 
 export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
   const app = Fastify({ logger: opts.logger ?? false });
+  const base = normalizeBasePath(opts.basePath);
   const state = new MockState(opts.config);
   const now = opts.now ?? (() => new Date());
   const doFetch = opts.fetch ?? globalThis.fetch;
@@ -101,8 +117,6 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
       .status(status)
       .send({ error: { code: status === 500 ? 'INTERNAL' : 'BAD_REQUEST', message: err.message } });
   });
-
-  app.get('/health', async () => ({ ok: true, target }));
 
   if (opts.linkSource) {
     const source = opts.linkSource;
@@ -129,7 +143,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
     const expected = Buffer.from(opts.adminPassword);
     app.addHook('onRequest', async (req, reply) => {
       const path = req.url.split('?')[0] ?? '';
-      if (path === WEBHOOK_PATH || path === '/health') return;
+      if (path === `${base}${WEBHOOK_PATH}` || path === `${base}/health`) return;
       const m = /^Basic (.+)$/i.exec(req.headers.authorization ?? '');
       const password = m ? Buffer.from(m[1]!, 'base64').toString('utf8').split(':').slice(1).join(':') : '';
       const given = Buffer.from(password);
@@ -141,172 +155,184 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
     });
   }
 
-  // ── Webhook receiver. Needs the exact raw body for HMAC → own JSON parser in an encapsulated context.
-  await app.register(async (hook) => {
-    hook.removeContentTypeParser('application/json');
-    hook.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) =>
-      done(null, body),
-    );
+  // Every route lives under the base path (none by default).
+  await app.register(
+    async (scope) => {
+      scope.get('/health', async () => ({ ok: true, target }));
 
-    hook.post(WEBHOOK_PATH, async (req, reply) => {
-      const raw = typeof req.body === 'string' ? req.body : '';
-      state.stats.requests += 1;
-      if (state.config.delay_ms > 0) await sleep(state.config.delay_ms);
-      if (state.config.fail_next > 0) {
-        state.config.fail_next -= 1;
-        state.stats.injected_failures += 1;
-        return reply.status(state.config.fail_status).send({ error: 'injected failure' });
-      }
-      const candidates = state.candidateSecrets();
-      if (candidates.length === 0) {
-        state.stats.rejected_signature += 1;
-        return reply.status(401).send({ error: 'secret is not configured in mock CRM' });
-      }
-      // Any known link may have sent it: the first secret that verifies the signature identifies the link.
-      let matched: (typeof candidates)[number] | null = null;
-      let reason = '';
-      for (const c of candidates) {
-        const verdict = verifySignature({
-          secret: c.secret,
-          rawBody: raw,
-          timestamp: firstHeader(req.headers[WEBHOOK_HEADERS.timestamp]),
-          signature: firstHeader(req.headers[WEBHOOK_HEADERS.signature]),
-          nowSec: Math.floor(now().getTime() / 1000),
+      // ── Webhook receiver. Needs the exact raw body for HMAC → own JSON parser in an encapsulated context.
+      await scope.register(async (hook) => {
+        hook.removeContentTypeParser('application/json');
+        hook.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) =>
+          done(null, body),
+        );
+
+        hook.post(WEBHOOK_PATH, async (req, reply) => {
+          const raw = typeof req.body === 'string' ? req.body : '';
+          state.stats.requests += 1;
+          if (state.config.delay_ms > 0) await sleep(state.config.delay_ms);
+          if (state.config.fail_next > 0) {
+            state.config.fail_next -= 1;
+            state.stats.injected_failures += 1;
+            return reply.status(state.config.fail_status).send({ error: 'injected failure' });
+          }
+          const candidates = state.candidateSecrets();
+          if (candidates.length === 0) {
+            state.stats.rejected_signature += 1;
+            return reply.status(401).send({ error: 'secret is not configured in mock CRM' });
+          }
+          // Any known link may have sent it: the first secret that verifies the signature identifies the link.
+          let matched: (typeof candidates)[number] | null = null;
+          let reason = '';
+          for (const c of candidates) {
+            const verdict = verifySignature({
+              secret: c.secret,
+              rawBody: raw,
+              timestamp: firstHeader(req.headers[WEBHOOK_HEADERS.timestamp]),
+              signature: firstHeader(req.headers[WEBHOOK_HEADERS.signature]),
+              nowSec: Math.floor(now().getTime() / 1000),
+            });
+            if (verdict.ok) {
+              matched = c;
+              break;
+            }
+            reason ||= verdict.reason;
+          }
+          if (!matched) {
+            state.stats.rejected_signature += 1;
+            return reply.status(401).send({ error: `invalid signature (${reason})` });
+          }
+          let payload: WebhookPayload;
+          try {
+            payload = WebhookPayload.parse(JSON.parse(raw));
+          } catch {
+            state.stats.rejected_payload += 1;
+            return reply.status(400).send({ error: 'invalid payload' });
+          }
+          const headerId = firstHeader(req.headers[WEBHOOK_HEADERS.id]);
+          if (headerId !== undefined && headerId !== payload.id) {
+            state.stats.rejected_payload += 1;
+            return reply.status(400).send({ error: 'X-Webhook-Id does not match payload id' });
+          }
+          const fresh = state.receive(payload, now().toISOString(), matched.endpoint_id);
+          return reply.status(200).send({ ok: true, duplicate: !fresh });
         });
-        if (verdict.ok) {
-          matched = c;
-          break;
+      });
+
+      // ── JSON API for tests and the UI.
+      scope.get('/api/state', async () => ({
+        config: state.publicConfig(),
+        stats: state.stats,
+        events: state.listEvents(),
+        bookings: state.listBookings(),
+        inbound: state.inbound,
+        target,
+      }));
+      scope.get('/api/events', async () => ({ items: state.listEvents() }));
+      scope.get('/api/config', async () => state.publicConfig());
+      scope.post('/api/config', async (req) => {
+        const body = ConfigBody.parse(req.body ?? {});
+        const { secret, endpoint_id, ...rest } = body;
+        state.config = {
+          ...state.config,
+          ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)),
+        };
+        if (secret !== undefined || endpoint_id !== undefined) {
+          userChoseLink = true;
+          const nextId = endpoint_id !== undefined ? endpoint_id : state.config.endpoint_id;
+          // Choosing a known endpoint without a secret switches to that link.
+          const nextSecret =
+            secret !== undefined
+              ? secret
+              : nextId && state.links.has(nextId)
+                ? state.links.get(nextId)!
+                : state.config.secret;
+          state.config.endpoint_id = nextId;
+          state.config.secret = nextSecret;
+          if (nextId && nextSecret) state.upsertLink({ endpoint_id: nextId, secret: nextSecret }, true);
+          // secret: null disconnects the active link (its webhooks are rejected from now on).
+          else if (secret === null && nextId) state.links.delete(nextId);
         }
-        reason ||= verdict.reason;
-      }
-      if (!matched) {
-        state.stats.rejected_signature += 1;
-        return reply.status(401).send({ error: `invalid signature (${reason})` });
-      }
-      let payload: WebhookPayload;
-      try {
-        payload = WebhookPayload.parse(JSON.parse(raw));
-      } catch {
-        state.stats.rejected_payload += 1;
-        return reply.status(400).send({ error: 'invalid payload' });
-      }
-      const headerId = firstHeader(req.headers[WEBHOOK_HEADERS.id]);
-      if (headerId !== undefined && headerId !== payload.id) {
-        state.stats.rejected_payload += 1;
-        return reply.status(400).send({ error: 'X-Webhook-Id does not match payload id' });
-      }
-      const fresh = state.receive(payload, now().toISOString(), matched.endpoint_id);
-      return reply.status(200).send({ ok: true, duplicate: !fresh });
-    });
-  });
-
-  // ── JSON API for tests and the UI.
-  app.get('/api/state', async () => ({
-    config: state.publicConfig(),
-    stats: state.stats,
-    events: state.listEvents(),
-    bookings: state.listBookings(),
-    inbound: state.inbound,
-    target,
-  }));
-  app.get('/api/events', async () => ({ items: state.listEvents() }));
-  app.get('/api/config', async () => state.publicConfig());
-  app.post('/api/config', async (req) => {
-    const body = ConfigBody.parse(req.body ?? {});
-    const { secret, endpoint_id, ...rest } = body;
-    state.config = {
-      ...state.config,
-      ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)),
-    };
-    if (secret !== undefined || endpoint_id !== undefined) {
-      userChoseLink = true;
-      const nextId = endpoint_id !== undefined ? endpoint_id : state.config.endpoint_id;
-      // Choosing a known endpoint without a secret switches to that link.
-      const nextSecret =
-        secret !== undefined
-          ? secret
-          : nextId && state.links.has(nextId)
-            ? state.links.get(nextId)!
-            : state.config.secret;
-      state.config.endpoint_id = nextId;
-      state.config.secret = nextSecret;
-      if (nextId && nextSecret) state.upsertLink({ endpoint_id: nextId, secret: nextSecret }, true);
-      // secret: null disconnects the active link (its webhooks are rejected from now on).
-      else if (secret === null && nextId) state.links.delete(nextId);
-    }
-    return state.publicConfig();
-  });
-  app.post('/api/reset', async () => {
-    state.reset();
-    return { ok: true };
-  });
-
-  app.post('/api/send-inbound', async (req, reply) => {
-    const body = SendInboundBody.parse(req.body ?? {});
-    const viaBooking = body.booking_id ? state.bookings.get(body.booking_id)?.endpoint_id : null;
-    const link =
-      state.linkFor(body.endpoint_id ?? viaBooking ?? null) ??
-      (body.endpoint_id ? null : state.linkFor(null));
-    if (!link) {
-      return reply.status(409).send({
-        error: body.endpoint_id
-          ? { code: 'UNKNOWN_LINK', message: 'Это подключение не настроено в мок CRM' }
-          : { code: 'NOT_CONFIGURED', message: 'Укажите secret и endpoint_id в настройках' },
+        return state.publicConfig();
       });
-    }
-    const { secret, endpoint_id } = link;
-    const eventId = body.event_id ?? `crm-${randomUUID()}`;
-    const event = {
-      event_id: eventId,
-      type: body.type,
-      ...(body.booking_id !== undefined && { booking_id: body.booking_id }),
-      ...(body.external_ref !== undefined && { external_ref: body.external_ref }),
-      ...(body.status !== undefined && { status: body.status }),
-      ...(body.payment_status !== undefined && { payment_status: body.payment_status }),
-      ...(body.reason !== undefined && { reason: body.reason }),
-      occurred_at: now().toISOString(),
-    };
-    const rawBody = JSON.stringify(event);
-    const url = `${target}${apiPaths.inbound(endpoint_id)}`;
-    const responses: { status: number; body: unknown }[] = [];
-    for (let i = 1; i <= body.repeat; i += 1) {
-      const headers = signRequest({
-        secret,
-        id: eventId,
-        event: body.type,
-        rawBody,
-        nowSec: Math.floor(now().getTime() / 1000),
+      scope.post('/api/reset', async () => {
+        state.reset();
+        return { ok: true };
       });
-      let status = 0;
-      let resBody: unknown;
-      try {
-        const res = await doFetch(url, { method: 'POST', headers: { ...headers }, body: rawBody });
-        status = res.status;
-        const text = await res.text();
-        try {
-          resBody = JSON.parse(text);
-        } catch {
-          resBody = text;
+
+      scope.post('/api/send-inbound', async (req, reply) => {
+        const body = SendInboundBody.parse(req.body ?? {});
+        const viaBooking = body.booking_id ? state.bookings.get(body.booking_id)?.endpoint_id : null;
+        const link =
+          state.linkFor(body.endpoint_id ?? viaBooking ?? null) ??
+          (body.endpoint_id ? null : state.linkFor(null));
+        if (!link) {
+          return reply.status(409).send({
+            error: body.endpoint_id
+              ? { code: 'UNKNOWN_LINK', message: 'Это подключение не настроено в мок CRM' }
+              : { code: 'NOT_CONFIGURED', message: 'Укажите secret и endpoint_id в настройках' },
+          });
         }
-      } catch (err) {
-        resBody = { error: err instanceof Error ? err.message : String(err) };
-      }
-      responses.push({ status, body: resBody });
-      state.logInbound({
-        at: now().toISOString(),
-        endpoint_id,
-        event_id: eventId,
-        type: body.type,
-        booking_id: body.booking_id ?? null,
-        request_no: i,
-        status,
-        response: resBody,
+        const { secret, endpoint_id } = link;
+        const eventId = body.event_id ?? `crm-${randomUUID()}`;
+        const event = {
+          event_id: eventId,
+          type: body.type,
+          ...(body.booking_id !== undefined && { booking_id: body.booking_id }),
+          ...(body.external_ref !== undefined && { external_ref: body.external_ref }),
+          ...(body.status !== undefined && { status: body.status }),
+          ...(body.payment_status !== undefined && { payment_status: body.payment_status }),
+          ...(body.reason !== undefined && { reason: body.reason }),
+          occurred_at: now().toISOString(),
+        };
+        const rawBody = JSON.stringify(event);
+        const url = `${target}${apiPaths.inbound(endpoint_id)}`;
+        const responses: { status: number; body: unknown }[] = [];
+        for (let i = 1; i <= body.repeat; i += 1) {
+          const headers = signRequest({
+            secret,
+            id: eventId,
+            event: body.type,
+            rawBody,
+            nowSec: Math.floor(now().getTime() / 1000),
+          });
+          let status = 0;
+          let resBody: unknown;
+          try {
+            const res = await doFetch(url, { method: 'POST', headers: { ...headers }, body: rawBody });
+            status = res.status;
+            const text = await res.text();
+            try {
+              resBody = JSON.parse(text);
+            } catch {
+              resBody = text;
+            }
+          } catch (err) {
+            resBody = { error: err instanceof Error ? err.message : String(err) };
+          }
+          responses.push({ status, body: resBody });
+          state.logInbound({
+            at: now().toISOString(),
+            endpoint_id,
+            event_id: eventId,
+            type: body.type,
+            booking_id: body.booking_id ?? null,
+            request_no: i,
+            status,
+            response: resBody,
+          });
+        }
+        return { event_id: eventId, endpoint_id, url, responses };
       });
-    }
-    return { event_id: eventId, endpoint_id, url, responses };
-  });
 
-  app.get('/', async (_req, reply) => reply.type('text/html; charset=utf-8').send(renderUi()));
+      scope.get('/', { prefixTrailingSlash: base ? 'slash' : 'both' }, async (_req, reply) =>
+        reply.type('text/html; charset=utf-8').send(renderUi({ basePath: base })),
+      );
+    },
+    { prefix: base },
+  );
+  // /crm → /crm/ (relative Location: correct behind any proxy / scheme).
+  if (base) app.get(base, async (_req, reply) => reply.redirect(`${base}/`, 301));
 
   app.decorate('state', state);
   await app.ready();

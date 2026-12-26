@@ -6,6 +6,12 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().default(3000),
   HOST: z.string().default('0.0.0.0'),
   DATABASE_URL: z.string().default('postgres://hb:hb@localhost:5433/hb'),
+  /**
+   * TLS to Postgres: 'auto' (default) — whatever sslmode in DATABASE_URL says, and TLS for Render's external hosts
+   * (*.render.com) that require it; 'require' — TLS with certificate verification; 'no-verify' — TLS without it;
+   * 'disable' — plain TCP. Render's internal URL (host dpg-…-a) needs no TLS.
+   */
+  DATABASE_SSL: z.enum(['auto', 'require', 'no-verify', 'disable']).default('auto'),
   /** Per-statement limit of app connections, ms (0 = off). */
   DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().nonnegative().default(30_000),
   /**
@@ -18,6 +24,14 @@ const EnvSchema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
   OTP_TEST_CODE: z.string().default('0000'),
   SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30),
+  /**
+   * Run the webhook worker inside the API process (single-container deployments such as the Render free plan, where
+   * a second process costs RAM). Off by default: docker compose runs the worker as its own service.
+   */
+  RUN_WORKER_IN_PROCESS: z
+    .enum(['0', '1', 'false', 'true', ''])
+    .default('0')
+    .transform((v) => v === '1' || v === 'true'),
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
   WEBHOOK_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),

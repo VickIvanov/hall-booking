@@ -34,5 +34,7 @@ const app = await buildMockCrm({
   },
   linkSource: sharedFile ? readLink : undefined,
   adminPassword: process.env.MOCK_CRM_ADMIN_PASSWORD || undefined,
+  // e.g. /crm when one public origin routes /crm/ to the mock (single-container Render image)
+  basePath: process.env.MOCK_CRM_BASE_PATH,
 });
 await app.listen({ port, host: process.env.MOCK_CRM_HOST ?? '0.0.0.0' });

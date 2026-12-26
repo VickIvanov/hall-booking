@@ -6,17 +6,18 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { pgConnection, type DatabaseSslMode } from './index';
 
 export const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../migrations');
 const LOCK_KEY = 727_001;
 
 export async function runMigrations(
   connectionString: string,
-  opts: { dir?: string; log?: (msg: string) => void } = {},
+  opts: { dir?: string; log?: (msg: string) => void; ssl?: DatabaseSslMode } = {},
 ): Promise<string[]> {
   const dir = opts.dir ?? MIGRATIONS_DIR;
   const log = opts.log ?? (() => {});
-  const client = new pg.Client({ connectionString });
+  const client = new pg.Client(pgConnection(connectionString, opts.ssl));
   await client.connect();
   const applied: string[] = [];
   try {

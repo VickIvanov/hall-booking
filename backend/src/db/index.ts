@@ -16,8 +16,43 @@ export type DbOrTrx = Kysely<DB> | Transaction<DB>;
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_IN_TX_TIMEOUT_MS = 60_000;
 
+export type DatabaseSslMode = 'auto' | 'require' | 'no-verify' | 'disable';
+
+/** Connection settings for node-postgres: the URL plus an explicit `ssl` when the mode asks for one. */
+export interface PgConnection {
+  connectionString: string;
+  ssl?: boolean | { rejectUnauthorized: boolean };
+}
+
+/**
+ * Resolves DATABASE_SSL against DATABASE_URL (node-postgres lets an sslmode in the URL override `ssl`, so explicit modes
+ * drop it from the URL):
+ *  - auto: the URL as is; a Render external host (*.render.com) without sslmode gets verified TLS, which it requires.
+ *    Render's internal URL (host dpg-…-a, private network) stays plain TCP;
+ *  - require: verified TLS; no-verify: TLS without certificate verification; disable: plain TCP.
+ */
+export function pgConnection(connectionString: string, mode: DatabaseSslMode = 'auto'): PgConnection {
+  let url: URL;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    return { connectionString }; // not a URL (e.g. key=value form): leave it to node-postgres
+  }
+  if (mode === 'auto') {
+    const external = url.hostname.toLowerCase().endsWith('.render.com');
+    return external && !url.searchParams.has('sslmode') && !url.searchParams.has('ssl')
+      ? { connectionString, ssl: { rejectUnauthorized: true } }
+      : { connectionString };
+  }
+  for (const p of ['sslmode', 'ssl', 'sslrootcert', 'sslcert', 'sslkey']) url.searchParams.delete(p);
+  const ssl = mode === 'disable' ? false : { rejectUnauthorized: mode === 'require' };
+  return { connectionString: url.toString(), ssl };
+}
+
 export interface CreateDbOptions {
   max?: number;
+  /** DATABASE_SSL (see pgConnection); default 'auto'. */
+  ssl?: DatabaseSslMode;
   /**
    * Bound on one statement. Also bounds how long a stuck query can hold locks or the cluster-wide xmin that the
    * external change feed waits for (bookings/queries.ts).
@@ -31,7 +66,7 @@ export interface CreateDbOptions {
 
 export function createDb(connectionString: string, opts: CreateDbOptions = {}): Db {
   const pool = new pg.Pool({
-    connectionString,
+    ...pgConnection(connectionString, opts.ssl),
     max: opts.max ?? 10,
     statement_timeout: opts.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS,
     idle_in_transaction_session_timeout: opts.idleInTransactionTimeoutMs ?? DEFAULT_IDLE_IN_TX_TIMEOUT_MS,

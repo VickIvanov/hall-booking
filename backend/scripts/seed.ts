@@ -320,7 +320,7 @@ async function seedHistory(trx: Trx, businessId: string): Promise<number> {
 }
 
 const config = loadConfig();
-const db = createDb(config.DATABASE_URL, { max: 2 });
+const db = createDb(config.DATABASE_URL, { max: 2, ssl: config.DATABASE_SSL });
 try {
   const existing = await db
     .selectFrom('businesses')

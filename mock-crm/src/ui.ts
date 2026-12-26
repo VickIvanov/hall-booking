@@ -1,5 +1,10 @@
-/** Single-page HTML UI of the mock CRM. Data comes from GET /api/state (polled); all text is escaped client-side. */
-export function renderUi(): string {
+/**
+ * Single-page HTML UI of the mock CRM. Data comes from GET <basePath>/api/state (polled); all text is escaped
+ * client-side. `basePath` ('' or e.g. '/crm', already normalized) prefixes every API call the page makes.
+ */
+export function renderUi(opts: { basePath?: string } = {}): string {
+  // JSON inside <script>: escape '<' so the value can never close the script element.
+  const base = JSON.stringify(opts.basePath ?? '').replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="ru">
 <head>
@@ -75,12 +80,13 @@ export function renderUi(): string {
 </main>
 <div id="toast"></div>
 <script>
+const BASE = ${base};
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 const fmt = (iso) => iso ? new Date(iso).toISOString().replace('T', ' ').slice(0, 19) : '';
 let configLoaded = false;
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const res = await fetch(BASE + path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(json.error?.message || json.error || res.statusText);
   return json;

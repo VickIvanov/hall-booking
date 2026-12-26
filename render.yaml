@@ -1,0 +1,41 @@
+# Render Blueprint: the demo on Render's free plan — one Docker web service (docker/render.Dockerfile: SPA + API +
+# in-process webhook worker + mock CRM under /crm/, behind nginx on $PORT) and one free Postgres.
+# Dashboard → New → Blueprint → this repository. The rest of the environment is baked into the image (see the
+# Dockerfile) or derived at start from RENDER_EXTERNAL_URL (docker/render/start.sh).
+databases:
+  - name: hall-booking-db
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: '16'
+    databaseName: hb
+    user: hb
+    # Private network only: the service uses the internal URL; no external connections (add your IP to connect psql).
+    ipAllowList: []
+
+services:
+  - type: web
+    name: hall-booking
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./docker/render.Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # Internal connection string (plain TCP inside Render's private network). DATABASE_SSL=auto would also turn on
+      # TLS for an external *.render.com URL; set require / no-verify / disable to force a mode.
+      - key: DATABASE_URL
+        fromDatabase:
+          name: hall-booking-db
+          property: connectionString
+      - key: DATABASE_SSL
+        value: auto
+      # Webhook secret of the demo endpoint → mock CRM (the seed pins the endpoint to it; the mock CRM reads it from the
+      # file the seed writes inside the container).
+      - key: MOCK_CRM_WEBHOOK_SECRET
+        generateValue: true
+      # Optional: Basic-auth password for the mock CRM page /crm/ (empty = open demo; its webhook receiver is always
+      # open and checks HMAC signatures).
+      - key: MOCK_CRM_ADMIN_PASSWORD
+        sync: false
