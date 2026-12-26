@@ -1,0 +1,83 @@
+name: hall-booking
+
+x-node-env: &node-env
+  NODE_ENV: production
+  LOG_LEVEL: info
+  DATABASE_URL: postgres://hb:hb@postgres:5432/hb
+  OTP_TEST_CODE: '0000'
+  PUBLIC_WEB_URL: http://localhost:8080
+  PUBLIC_API_URL: http://localhost:8080
+  MOCK_CRM_WEBHOOK_URL: http://mock-crm:4000/webhooks/hall-booking
+  MOCK_CRM_TARGET_API_URL: http://backend:3000
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hb
+      POSTGRES_PASSWORD: hb
+      POSTGRES_DB: hb
+    ports:
+      - '5433:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U hb -d hb']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+    environment:
+      <<: *node-env
+      PORT: '3000'
+      HOST: 0.0.0.0
+    # migrate + idempotent seed on every start, then serve
+    command: ['sh', '-c', 'npm run migrate && npm run seed && npm run start -w @hb/backend']
+    # not published on the host (dev backend uses 3000); reach it via http://localhost:8080/api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+    environment:
+      <<: *node-env
+    command: ['npm', 'run', 'start:worker', '-w', '@hb/backend']
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  mock-crm:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+    environment:
+      <<: *node-env
+      MOCK_CRM_PORT: '4000'
+    command: ['npm', 'run', 'start', '-w', '@hb/mock-crm']
+    ports:
+      - '4000:4000'
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - '8080:80'
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pgdata:

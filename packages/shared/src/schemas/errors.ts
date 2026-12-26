@@ -1,0 +1,42 @@
+import { z } from 'zod';
+
+/**
+ * Machine-readable error codes. HTTP status in comments. Every error response has the shape
+ * `{ error: { code, message, details? } }` (message is human-readable, Russian for user-facing errors).
+ */
+export const ErrorCode = z.enum([
+  'VALIDATION_ERROR', // 400 — zod validation failed; details = zod issues
+  'BAD_REQUEST', // 400
+  'UNAUTHORIZED', // 401 — missing/invalid session or API key
+  'INVALID_SIGNATURE', // 401 — webhook HMAC wrong or timestamp stale (>5 min)
+  'OTP_INVALID', // 401 — wrong/expired code
+  'FORBIDDEN', // 403
+  'NOT_FOUND', // 404 — also for cross-tenant ids
+  'CONFLICT', // 409 — generic
+  'SLOT_TAKEN', // 409 — overlaps another booking (SQLSTATE 23P01)
+  'VERSION_CONFLICT', // 409 — optimistic lock failed; details.current_version
+  'INVALID_TRANSITION', // 409 — e.g. cancelling a cancelled booking
+  'SLUG_TAKEN', // 409
+  'HAS_DEPENDENTS', // 409 — e.g. deleting a hall/location that has bookings/halls
+  'OUTSIDE_WORKING_HOURS', // 422
+  'INVALID_DURATION', // 422 — below min duration or not a multiple of slot step
+  'IN_PAST', // 422
+  'HALL_INACTIVE', // 422
+  'PROMO_INVALID', // 422 — unknown / expired / exhausted promo code
+  'CANCEL_POLICY', // 422 — too late to cancel by client per cancel_policy_hours
+  'IDEMPOTENCY_KEY_REUSED', // 422 — same Idempotency-Key with a different request body
+  'IDEMPOTENCY_IN_PROGRESS', // 409 — same key still being processed
+  'UNPROCESSABLE', // 422 — generic business rule
+  'RATE_LIMITED', // 429
+  'INTERNAL', // 500
+]);
+export type ErrorCode = z.infer<typeof ErrorCode>;
+
+export const ErrorBody = z.object({
+  code: z.string(),
+  message: z.string(),
+  details: z.unknown().optional(),
+});
+
+export const ErrorResponse = z.object({ error: ErrorBody });
+export type ErrorResponse = z.infer<typeof ErrorResponse>;

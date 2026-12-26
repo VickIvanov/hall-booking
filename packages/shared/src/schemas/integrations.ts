@@ -1,0 +1,227 @@
+import { z } from 'zod';
+import { IsoDateTime, PhoneInput, Uuid } from './common';
+import { BookingDto, BookingStatus, PaymentStatus } from './bookings';
+
+export const WebhookEventType = z.enum(['booking.created', 'booking.updated', 'booking.cancelled']);
+export type WebhookEventType = z.infer<typeof WebhookEventType>;
+export const WEBHOOK_EVENT_TYPES = WebhookEventType.options;
+
+/** Source of a change recorded in outbox events (consumers drop their own 'external' echoes). */
+export const EventSource = z.enum(['admin', 'client', 'external', 'system']);
+export type EventSource = z.infer<typeof EventSource>;
+
+// ── Outbound webhook payload (body of POST to integration endpoint url).
+// Headers: X-Webhook-Id (= id, dedupe on it), X-Webhook-Event (= type), X-Webhook-Timestamp (unix seconds),
+// X-Webhook-Signature: sha256=<hex HMAC_SHA256(secret, `${timestamp}.${rawBody}`)>
+export const BookingSnapshot = BookingDto.omit({ price_breakdown: true });
+export type BookingSnapshot = z.infer<typeof BookingSnapshot>;
+export const WebhookPayload = z.object({
+  id: Uuid,
+  type: WebhookEventType,
+  occurred_at: IsoDateTime,
+  business_id: Uuid,
+  source: EventSource,
+  data: z.object({
+    booking: BookingSnapshot,
+    /** booking.updated only: previous values of changed fields. */
+    previous: BookingSnapshot.partial().optional(),
+  }),
+});
+export type WebhookPayload = z.infer<typeof WebhookPayload>;
+
+// ── Endpoints: /api/v1/businesses/:bid/integrations/endpoints[/:id]
+export const IntegrationEndpointDto = z.object({
+  id: Uuid,
+  name: z.string(),
+  url: z.string(),
+  event_types: z.array(WebhookEventType),
+  is_active: z.boolean(),
+  /** Masked secret, e.g. "whsec_ab12…". */
+  secret_preview: z.string(),
+  /** Absolute URL external system posts inbound events to: {PUBLIC_API_URL}/api/v1/integrations/inbound/{id} */
+  inbound_url: z.string(),
+  created_at: IsoDateTime,
+  updated_at: IsoDateTime,
+});
+export type IntegrationEndpointDto = z.infer<typeof IntegrationEndpointDto>;
+export const IntegrationEndpointListResponse = z.object({ items: z.array(IntegrationEndpointDto) });
+export type IntegrationEndpointListResponse = z.infer<typeof IntegrationEndpointListResponse>;
+export const HttpUrl = z.url({ protocol: /^https?$/ });
+export const CreateEndpointBody = z.object({
+  name: z.string().trim().min(1).max(120),
+  url: HttpUrl,
+  event_types: z
+    .array(WebhookEventType)
+    .min(1)
+    .default([...WEBHOOK_EVENT_TYPES]),
+  is_active: z.boolean().default(true),
+});
+export type CreateEndpointBody = z.input<typeof CreateEndpointBody>;
+export const UpdateEndpointBody = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    url: HttpUrl,
+    event_types: z.array(WebhookEventType).min(1),
+    is_active: z.boolean(),
+  })
+  .partial();
+export type UpdateEndpointBody = z.input<typeof UpdateEndpointBody>;
+/** POST create → 201 EndpointWithSecret; POST /:id/rotate-secret → EndpointWithSecret; GET /:id/secret → EndpointWithSecret. */
+export const EndpointWithSecretDto = IntegrationEndpointDto.extend({ secret: z.string() });
+export type EndpointWithSecretDto = z.infer<typeof EndpointWithSecretDto>;
+// DELETE /:id → 204
+
+// ── Deliveries log: GET /api/v1/businesses/:bid/integrations/deliveries?endpoint_id&status&booking_id&limit&before
+export const DeliveryStatus = z.enum(['pending', 'failed', 'delivered', 'dead']);
+export type DeliveryStatus = z.infer<typeof DeliveryStatus>;
+export const DeliveryListQuery = z.object({
+  endpoint_id: Uuid.optional(),
+  status: DeliveryStatus.optional(),
+  booking_id: Uuid.optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  /** Cursor: created_at of the last item of the previous page (newest first). */
+  before: IsoDateTime.optional(),
+});
+export type DeliveryListQuery = z.input<typeof DeliveryListQuery>;
+export const WebhookDeliveryDto = z.object({
+  id: Uuid,
+  endpoint_id: Uuid,
+  endpoint_name: z.string(),
+  event_id: Uuid,
+  event_type: WebhookEventType,
+  booking_id: Uuid,
+  status: DeliveryStatus,
+  attempts: z.number().int(),
+  next_attempt_at: IsoDateTime.nullable(),
+  last_attempt_at: IsoDateTime.nullable(),
+  last_status_code: z.number().int().nullable(),
+  last_error: z.string().nullable(),
+  delivered_at: IsoDateTime.nullable(),
+  created_at: IsoDateTime,
+});
+export type WebhookDeliveryDto = z.infer<typeof WebhookDeliveryDto>;
+export const DeliveryListResponse = z.object({ items: z.array(WebhookDeliveryDto) });
+export type DeliveryListResponse = z.infer<typeof DeliveryListResponse>;
+// GET /deliveries/:id → WebhookDeliveryDetailDto (includes the payload that is/was sent)
+export const WebhookDeliveryDetailDto = WebhookDeliveryDto.extend({ payload: WebhookPayload });
+export type WebhookDeliveryDetailDto = z.infer<typeof WebhookDeliveryDetailDto>;
+// POST /deliveries/:id/retry → WebhookDeliveryDto (status → pending, next_attempt_at = now; delivered → 409 INVALID_TRANSITION)
+
+// ── Inbound: POST /api/v1/integrations/inbound/:endpointId  (no session; HMAC-signed with endpoint secret,
+// same headers as outbound). Bad signature / stale timestamp (> 5 min) → 401 INVALID_SIGNATURE.
+// Duplicate (endpoint_id, event_id) → replays the stored status+body, no second effect.
+export const InboundEventType = z.enum(['booking.status_changed', 'booking.cancelled']);
+export type InboundEventType = z.infer<typeof InboundEventType>;
+export const InboundEventBody = z
+  .object({
+    event_id: z.string().min(1).max(200),
+    type: InboundEventType,
+    booking_id: Uuid.optional(),
+    external_ref: z.string().min(1).max(200).optional(),
+    /** booking.status_changed: target status. */
+    status: BookingStatus.optional(),
+    /** Optional payment status change carried with status_changed. */
+    payment_status: PaymentStatus.optional(),
+    reason: z.string().max(500).optional(),
+    occurred_at: IsoDateTime,
+  })
+  .refine((b) => b.booking_id != null || b.external_ref != null, {
+    message: 'Нужен booking_id или external_ref',
+    path: ['booking_id'],
+  })
+  .refine((b) => b.type !== 'booking.status_changed' || b.status != null || b.payment_status != null, {
+    message: 'Для booking.status_changed нужен status или payment_status',
+    path: ['status'],
+  });
+export type InboundEventBody = z.input<typeof InboundEventBody>;
+export const InboundEventParams = z.object({ endpointId: Uuid });
+/** 200 result. Errors (404 unknown booking, 409 invalid transition) use the standard error shape and are stored too. */
+export const InboundResultDto = z.object({
+  event_id: z.string(),
+  /** applied = state changed; noop = already in target state. */
+  result: z.enum(['applied', 'noop']),
+  booking_id: Uuid,
+  status: BookingStatus,
+  payment_status: PaymentStatus,
+});
+export type InboundResultDto = z.infer<typeof InboundResultDto>;
+// GET /api/v1/businesses/:bid/integrations/inbound-events?endpoint_id&limit → { items: InboundEventDto[] }
+export const InboundEventDto = z.object({
+  id: Uuid,
+  endpoint_id: Uuid,
+  event_id: z.string(),
+  type: z.string(),
+  booking_id: Uuid.nullable(),
+  result_status: z.number().int(),
+  result_body: z.unknown(),
+  payload: z.unknown(),
+  received_at: IsoDateTime,
+});
+export type InboundEventDto = z.infer<typeof InboundEventDto>;
+export const InboundEventListQuery = z.object({
+  endpoint_id: Uuid.optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+export const InboundEventListResponse = z.object({ items: z.array(InboundEventDto) });
+export type InboundEventListResponse = z.infer<typeof InboundEventListResponse>;
+
+// ── API keys: /api/v1/businesses/:bid/integrations/api-keys
+export const ApiKeyDto = z.object({
+  id: Uuid,
+  name: z.string(),
+  /** First chars of the key for display, e.g. "hbk_3f9a". */
+  key_prefix: z.string(),
+  created_at: IsoDateTime,
+  last_used_at: IsoDateTime.nullable(),
+  revoked_at: IsoDateTime.nullable(),
+});
+export type ApiKeyDto = z.infer<typeof ApiKeyDto>;
+export const ApiKeyListResponse = z.object({ items: z.array(ApiKeyDto) });
+export type ApiKeyListResponse = z.infer<typeof ApiKeyListResponse>;
+export const CreateApiKeyBody = z.object({ name: z.string().trim().min(1).max(120) });
+export type CreateApiKeyBody = z.input<typeof CreateApiKeyBody>;
+/** POST → 201; `key` is shown only once (only sha256 is stored). */
+export const CreateApiKeyResponse = z.object({ api_key: ApiKeyDto, key: z.string() });
+export type CreateApiKeyResponse = z.infer<typeof CreateApiKeyResponse>;
+// POST /api-keys/:id/revoke → ApiKeyDto
+
+// ── External REST API (auth: header `X-Api-Key: hbk_...`; scoped to the key's business)
+// GET   /api/v1/external/bookings?from&to[&hall_id][&status][&updated_since] → BookingListResponse
+// GET   /api/v1/external/bookings/:id → BookingDto
+// POST  /api/v1/external/bookings → 201 BookingDto (source='external')
+// PATCH /api/v1/external/bookings/:id → BookingDto
+// Mutating requests honor `Idempotency-Key` header (24h): same key+same body → stored response replayed;
+// same key + different body → 422 IDEMPOTENCY_KEY_REUSED; still in flight → 409 IDEMPOTENCY_IN_PROGRESS.
+export const ExternalBookingListQuery = z.object({
+  from: IsoDateTime.optional(),
+  to: IsoDateTime.optional(),
+  hall_id: Uuid.optional(),
+  status: BookingStatus.optional(),
+  updated_since: IsoDateTime.optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+});
+export type ExternalBookingListQuery = z.input<typeof ExternalBookingListQuery>;
+export const ExternalCreateBookingBody = z.object({
+  hall_id: Uuid,
+  starts_at: IsoDateTime,
+  ends_at: IsoDateTime,
+  client_name: z.string().trim().min(1).max(120),
+  client_phone: PhoneInput,
+  external_ref: z.string().trim().min(1).max(200).optional(),
+  comment: z.string().trim().max(1000).nullable().optional(),
+  status: z.enum(['pending', 'confirmed']).default('confirmed'),
+});
+export type ExternalCreateBookingBody = z.input<typeof ExternalCreateBookingBody>;
+export const ExternalUpdateBookingBody = z.object({
+  version: z.number().int().positive().optional(),
+  status: BookingStatus.optional(),
+  payment_status: PaymentStatus.optional(),
+  external_ref: z.string().trim().min(1).max(200).nullable().optional(),
+  comment: z.string().trim().max(1000).nullable().optional(),
+  hall_id: Uuid.optional(),
+  starts_at: IsoDateTime.optional(),
+  ends_at: IsoDateTime.optional(),
+  cancel_reason: z.string().trim().max(500).optional(),
+});
+export type ExternalUpdateBookingBody = z.input<typeof ExternalUpdateBookingBody>;
+export const ExternalBookingParams = z.object({ id: Uuid });

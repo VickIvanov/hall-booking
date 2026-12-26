@@ -1,0 +1,317 @@
+/**
+ * Kysely table types — hand-written to mirror migrations/*.sql exactly. Update together with migrations.
+ * Notes: timestamptz → Date; time → string "HH:MM:SS"; jsonb → unknown/typed; int8 → number (parser set in db/index.ts);
+ * smallint[] / text[] → arrays.
+ */
+import type { ColumnType, Generated, Insertable, Selectable, Updateable } from 'kysely';
+import type { PriceBreakdown } from '@hb/shared';
+
+type Timestamp = ColumnType<Date, Date | string, Date | string>;
+type CreatedAt = ColumnType<Date, Date | string | undefined, never>;
+type UpdatedAt = ColumnType<Date, Date | string | undefined, Date | string>;
+/** Json column: read as T, written as T (kysely-pg serializes objects; arrays must be JSON.stringify'ed). */
+type Json<T> = ColumnType<T, T | string, T | string>;
+
+export interface UsersTable {
+  id: Generated<string>;
+  phone: string;
+  name: string | null;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface OtpChallengesTable {
+  id: Generated<string>;
+  phone: string;
+  code_hash: string;
+  attempts: Generated<number>;
+  expires_at: Timestamp;
+  consumed_at: Timestamp | null;
+  created_at: CreatedAt;
+}
+
+export interface SessionsTable {
+  id: Generated<string>;
+  user_id: string;
+  token_hash: string;
+  created_at: CreatedAt;
+  expires_at: Timestamp;
+  last_used_at: Timestamp | null;
+  revoked_at: Timestamp | null;
+}
+
+export interface BusinessesTable {
+  id: Generated<string>;
+  name: string;
+  slug: string;
+  timezone: Generated<string>;
+  currency: Generated<'RUB'>;
+  cancel_policy_hours: Generated<number>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface BusinessMembersTable {
+  business_id: string;
+  user_id: string;
+  role: 'owner' | 'admin';
+  created_at: CreatedAt;
+}
+
+export interface LocationsTable {
+  id: Generated<string>;
+  business_id: string;
+  name: string;
+  address: string | null;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface HallsTable {
+  id: Generated<string>;
+  business_id: string;
+  location_id: string;
+  name: string;
+  description: string | null;
+  capacity: number | null;
+  area_m2: number | null;
+  base_price_per_hour: Generated<number>;
+  min_duration_min: Generated<number>;
+  slot_step_min: Generated<number>;
+  is_active: Generated<boolean>;
+  sort_order: Generated<number>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface HallWorkingHoursTable {
+  id: Generated<string>;
+  hall_id: string;
+  weekday: number;
+  /** "HH:MM:SS" on read; "HH:MM" accepted on write. "24:00:00" possible for closes_at. */
+  opens_at: string;
+  closes_at: string;
+}
+
+export interface PriceRulesTable {
+  id: Generated<string>;
+  business_id: string;
+  hall_id: string | null;
+  name: string | null;
+  weekdays: number[];
+  time_from: string;
+  time_to: string;
+  price_per_hour: number;
+  priority: Generated<number>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface DurationDiscountsTable {
+  id: Generated<string>;
+  business_id: string;
+  hall_id: string | null;
+  min_duration_min: number;
+  percent: number;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface PromoCodesTable {
+  id: Generated<string>;
+  business_id: string;
+  code: string;
+  percent: number | null;
+  amount: number | null;
+  valid_from: Timestamp | null;
+  valid_to: Timestamp | null;
+  max_uses: number | null;
+  used_count: Generated<number>;
+  is_active: Generated<boolean>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface SeriesRule {
+  first_starts_at: string;
+  duration_min: number;
+  count: number;
+  interval_weeks: number;
+}
+
+export interface BookingSeriesTable {
+  id: Generated<string>;
+  business_id: string;
+  hall_id: string;
+  client_user_id: string | null;
+  client_name: string;
+  client_phone: string;
+  rule: Json<SeriesRule>;
+  comment: string | null;
+  created_by: string | null;
+  created_at: CreatedAt;
+}
+
+export type BookingStatusDb = 'pending' | 'confirmed' | 'cancelled';
+export type PaymentStatusDb = 'unpaid' | 'paid' | 'refunded';
+export type BookingSourceDb = 'admin' | 'client' | 'external';
+export type CancelledByDb = 'admin' | 'client' | 'external' | 'system';
+
+export interface BookingsTable {
+  id: Generated<string>;
+  business_id: string;
+  hall_id: string;
+  client_user_id: string | null;
+  client_name: string;
+  client_phone: string;
+  starts_at: Timestamp;
+  ends_at: Timestamp;
+  /** GENERATED tstzrange — never insert/update; use in raw SQL only. */
+  period: ColumnType<string, never, never>;
+  status: Generated<BookingStatusDb>;
+  payment_status: Generated<PaymentStatusDb>;
+  total_price: number;
+  price_breakdown: Json<PriceBreakdown>;
+  promo_code_id: string | null;
+  source: BookingSourceDb;
+  external_ref: string | null;
+  series_id: string | null;
+  comment: string | null;
+  version: Generated<number>;
+  created_by: string | null;
+  cancelled_at: Timestamp | null;
+  cancel_reason: string | null;
+  cancelled_by: CancelledByDb | null;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export type OutboxEventType = 'booking.created' | 'booking.updated' | 'booking.cancelled';
+export type EventSourceDb = 'admin' | 'client' | 'external' | 'system';
+
+export interface OutboxEventsTable {
+  id: Generated<string>;
+  seq: ColumnType<number, never, never>;
+  business_id: string;
+  aggregate_id: string;
+  type: OutboxEventType;
+  payload: Json<unknown>;
+  source: EventSourceDb;
+  created_at: CreatedAt;
+  dispatched_at: Timestamp | null;
+}
+
+export interface IntegrationEndpointsTable {
+  id: Generated<string>;
+  business_id: string;
+  name: string;
+  url: string;
+  secret: string;
+  event_types: Generated<OutboxEventType[]>;
+  is_active: Generated<boolean>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export type DeliveryStatusDb = 'pending' | 'failed' | 'delivered' | 'dead';
+
+export interface WebhookDeliveriesTable {
+  id: Generated<string>;
+  business_id: string;
+  endpoint_id: string;
+  event_id: string;
+  event_seq: number;
+  aggregate_id: string;
+  event_type: OutboxEventType;
+  status: Generated<DeliveryStatusDb>;
+  attempts: Generated<number>;
+  next_attempt_at: Generated<Date>;
+  last_attempt_at: Timestamp | null;
+  last_status_code: number | null;
+  last_error: string | null;
+  delivered_at: Timestamp | null;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+export interface InboundEventsTable {
+  id: Generated<string>;
+  business_id: string;
+  endpoint_id: string;
+  event_id: string;
+  type: string;
+  payload: Json<unknown>;
+  booking_id: string | null;
+  result_status: number;
+  result_body: Json<unknown>;
+  received_at: CreatedAt;
+}
+
+export interface ApiKeysTable {
+  id: Generated<string>;
+  business_id: string;
+  name: string;
+  key_prefix: string;
+  key_hash: string;
+  created_by: string | null;
+  created_at: CreatedAt;
+  last_used_at: Timestamp | null;
+  revoked_at: Timestamp | null;
+}
+
+export interface IdempotencyKeysTable {
+  id: Generated<string>;
+  business_id: string;
+  api_key_id: string;
+  key: string;
+  method: string;
+  path: string;
+  request_hash: string;
+  response_status: number | null;
+  response_body: Json<unknown> | null;
+  created_at: CreatedAt;
+  expires_at: Generated<Date>;
+}
+
+export interface DB {
+  users: UsersTable;
+  otp_challenges: OtpChallengesTable;
+  sessions: SessionsTable;
+  businesses: BusinessesTable;
+  business_members: BusinessMembersTable;
+  locations: LocationsTable;
+  halls: HallsTable;
+  hall_working_hours: HallWorkingHoursTable;
+  price_rules: PriceRulesTable;
+  duration_discounts: DurationDiscountsTable;
+  promo_codes: PromoCodesTable;
+  booking_series: BookingSeriesTable;
+  bookings: BookingsTable;
+  outbox_events: OutboxEventsTable;
+  integration_endpoints: IntegrationEndpointsTable;
+  webhook_deliveries: WebhookDeliveriesTable;
+  inbound_events: InboundEventsTable;
+  api_keys: ApiKeysTable;
+  idempotency_keys: IdempotencyKeysTable;
+}
+
+export type User = Selectable<UsersTable>;
+export type Business = Selectable<BusinessesTable>;
+export type Location = Selectable<LocationsTable>;
+export type Hall = Selectable<HallsTable>;
+export type NewHall = Insertable<HallsTable>;
+export type HallUpdate = Updateable<HallsTable>;
+export type WorkingHoursRow = Selectable<HallWorkingHoursTable>;
+export type PriceRule = Selectable<PriceRulesTable>;
+export type DurationDiscount = Selectable<DurationDiscountsTable>;
+export type PromoCode = Selectable<PromoCodesTable>;
+export type BookingSeries = Selectable<BookingSeriesTable>;
+export type Booking = Selectable<BookingsTable>;
+export type NewBooking = Insertable<BookingsTable>;
+export type BookingUpdate = Updateable<BookingsTable>;
+export type OutboxEvent = Selectable<OutboxEventsTable>;
+export type IntegrationEndpoint = Selectable<IntegrationEndpointsTable>;
+export type WebhookDelivery = Selectable<WebhookDeliveriesTable>;
+export type InboundEvent = Selectable<InboundEventsTable>;
+export type ApiKey = Selectable<ApiKeysTable>;
+export type IdempotencyKey = Selectable<IdempotencyKeysTable>;
