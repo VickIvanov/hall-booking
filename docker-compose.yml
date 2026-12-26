@@ -1,5 +1,3 @@
-name: hall-booking
-
 x-node-env: &node-env
   NODE_ENV: production
   LOG_LEVEL: info
