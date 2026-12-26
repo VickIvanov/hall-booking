@@ -12,6 +12,14 @@ import { pathToFileURL } from 'node:url';
 import pino, { type Logger } from 'pino';
 import { loadConfig, type Config } from './config';
 import { createDb, type Db } from './db/index';
+import {
+  attemptDelivery,
+  claimDueDeliveries,
+  dispatchOutbox,
+  LEASE_GRACE_MS,
+  purgeExpiredIdempotencyKeys,
+  type DeliveryDeps,
+} from './modules/integrations/delivery';
 
 export interface WorkerDeps {
   db: Db;
@@ -20,6 +28,10 @@ export interface WorkerDeps {
   /** Injectable for tests. */
   fetch?: typeof fetch;
   now?: () => Date;
+  /** Injectable jitter source (tests). */
+  random?: () => number;
+  /** Deliveries attempted concurrently per tick. */
+  batchSize?: number;
 }
 
 export interface TickResult {
@@ -41,9 +53,40 @@ export function createWorker(deps: WorkerDeps): Worker {
   let running: Promise<unknown> | null = null;
   let stopped = false;
 
+  const now = deps.now ?? (() => new Date());
+  const batchSize = deps.batchSize ?? 20;
+  const deliveryDeps: DeliveryDeps = {
+    db: deps.db,
+    config: deps.config,
+    logger: deps.logger,
+    fetch: deps.fetch ?? globalThis.fetch,
+    now,
+    random: deps.random,
+  };
+  let lastPurge = 0;
+
   async function tick(): Promise<TickResult> {
-    // TODO(integrations): implement dispatch + delivery.
-    return { dispatched: 0, delivered: 0, failed: 0, dead: 0 };
+    const result: TickResult = { dispatched: 0, delivered: 0, failed: 0, dead: 0 };
+    // Drain the outbox (bounded) so fresh events are delivered in the same tick.
+    for (let i = 0; i < 10; i += 1) {
+      const n = await dispatchOutbox(deps.db, now());
+      result.dispatched += n;
+      if (n === 0) break;
+    }
+    const claimed = await claimDueDeliveries(
+      deps.db,
+      now(),
+      batchSize,
+      deps.config.WEBHOOK_TIMEOUT_MS + LEASE_GRACE_MS,
+    );
+    const outcomes = await Promise.all(claimed.map((d) => attemptDelivery(deliveryDeps, d)));
+    for (const o of outcomes) result[o] += 1;
+
+    if (Date.now() - lastPurge > 60_000) {
+      lastPurge = Date.now();
+      await purgeExpiredIdempotencyKeys(deps.db, now());
+    }
+    return result;
   }
 
   function schedule() {

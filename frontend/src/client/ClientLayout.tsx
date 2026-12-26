@@ -11,14 +11,21 @@ export function ClientLayout() {
       <Box component="header" bg="white" style={{ borderBottom: '1px solid var(--mantine-color-gray-3)' }}>
         <Container size="md" py="sm">
           <Group justify="space-between" wrap="nowrap">
-            <Anchor component={Link} to="/" fw={700} c="dark" underline="never">
-              Бронирование залов
+            <Anchor
+              component={Link}
+              to="/"
+              fw={700}
+              c="dark"
+              underline="never"
+              style={{ whiteSpace: 'nowrap' }}
+            >
+              Бронирование
             </Anchor>
             <Group gap="xs" wrap="nowrap">
               {auth.isAuthenticated ? (
                 <>
                   <Button component={Link} to="/me" variant="light" size="xs">
-                    Мои бронирования
+                    Мои брони
                   </Button>
                   <Button variant="subtle" size="xs" onClick={() => void auth.logout()}>
                     Выйти

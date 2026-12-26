@@ -1,0 +1,147 @@
+.day {
+  min-width: 52px;
+  padding: 6px 4px;
+  border-radius: var(--mantine-radius-md);
+  border: 1px solid var(--mantine-color-gray-3);
+  background: var(--mantine-color-white);
+  text-align: center;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+
+  &:hover {
+    border-color: var(--mantine-primary-color-filled);
+  }
+
+  &[data-selected] {
+    background: var(--mantine-primary-color-filled);
+    border-color: var(--mantine-primary-color-filled);
+    color: var(--mantine-color-white);
+  }
+}
+
+.dayWeekday {
+  color: var(--mantine-color-dimmed);
+
+  .day[data-weekend] & {
+    color: var(--mantine-color-red-6);
+  }
+
+  .day[data-selected] & {
+    color: var(--mantine-color-white);
+  }
+}
+
+.dayMonth {
+  color: var(--mantine-color-dimmed);
+
+  .day[data-selected] & {
+    color: var(--mantine-color-white);
+  }
+}
+
+.hall {
+  display: block;
+  width: 100%;
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  border-radius: var(--mantine-radius-md);
+  border: 1px solid var(--mantine-color-gray-3);
+  background: var(--mantine-color-white);
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+
+  &:hover {
+    border-color: var(--mantine-color-gray-5);
+  }
+
+  &[data-selected] {
+    border-color: var(--mantine-primary-color-filled);
+    box-shadow: 0 0 0 1px var(--mantine-primary-color-filled);
+  }
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 6px;
+}
+
+.slot {
+  min-height: 52px;
+  padding: 6px 4px;
+  border-radius: var(--mantine-radius-sm);
+  border: 1px solid var(--mantine-color-gray-3);
+  background: var(--mantine-color-white);
+  text-align: center;
+  line-height: 1.2;
+  transition:
+    background 100ms ease,
+    border-color 100ms ease;
+
+  &[data-state='startable']:hover,
+  &[data-state='tail']:hover {
+    border-color: var(--mantine-primary-color-filled);
+  }
+
+  &[data-state='tail'] {
+    background: var(--mantine-color-gray-0);
+  }
+
+  &[data-state='unavailable'] {
+    background: var(--mantine-color-gray-1);
+    color: var(--mantine-color-gray-5);
+    cursor: not-allowed;
+    text-decoration: line-through;
+  }
+
+  &[data-state='selected'] {
+    background: var(--mantine-primary-color-light);
+    border-color: var(--mantine-primary-color-filled);
+    color: var(--mantine-primary-color-light-color);
+  }
+
+  &[data-edge] {
+    background: var(--mantine-primary-color-filled);
+    color: var(--mantine-color-white);
+  }
+}
+
+.slotTime {
+  font-weight: 600;
+  font-size: var(--mantine-font-size-sm);
+}
+
+.slotPrice {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.legendSwatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--mantine-color-gray-3);
+  background: var(--mantine-color-white);
+
+  &[data-kind='selected'] {
+    background: var(--mantine-primary-color-filled);
+    border-color: var(--mantine-primary-color-filled);
+  }
+
+  &[data-kind='unavailable'] {
+    background: var(--mantine-color-gray-1);
+  }
+}
+
+.bottomBar {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  margin: 0 calc(var(--mantine-spacing-sm) * -1);
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  padding-bottom: calc(var(--mantine-spacing-sm) + env(safe-area-inset-bottom));
+  background: var(--mantine-color-white);
+  border-top: 1px solid var(--mantine-color-gray-3);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.06);
+}

@@ -1,0 +1,367 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Route, Routes } from 'react-router-dom';
+import { apiPaths, type AnalyticsMetrics } from '@hb/shared';
+import { renderWithProviders } from '../../test/render';
+import { PricingPage } from '../PricingPage';
+import { IntegrationsPage } from '../IntegrationsPage';
+import { SettingsPage } from '../SettingsPage';
+import { AnalyticsPage } from '../AnalyticsPage';
+import { AdminLayout } from '../AdminLayout';
+import { apiError, mockApi, ok } from './mockApi';
+import { BID, breakdown, business, hall, HALL_A, LOC } from './fixtures';
+
+afterEach(() => vi.unstubAllGlobals());
+
+const EP = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+
+function renderAt(path: string, element: React.ReactElement, route: string) {
+  renderWithProviders(
+    <Routes>
+      <Route path={path} element={element} />
+    </Routes>,
+    { route },
+  );
+}
+
+describe('PricingPage', () => {
+  it('rules: validation, create with weekday presets, price grid preview', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.priceRules(BID)}`]: () =>
+        ok({
+          items: [
+            {
+              id: 'r1',
+              hall_id: null,
+              name: 'Вечер',
+              weekdays: [1, 2, 3, 4, 5],
+              time_from: '18:00',
+              time_to: '23:00',
+              price_per_hour: 200_000,
+              priority: 0,
+            },
+          ],
+        }),
+      [`POST ${apiPaths.priceRules(BID)}`]: (req) => ({
+        status: 201,
+        body: { id: 'r2', ...(req.body as object) },
+      }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/pricing', <PricingPage />, `/admin/${BID}/pricing`);
+    expect(await screen.findByText('Вечер')).toBeInTheDocument();
+    expect(screen.getByText('Пн–Пт')).toBeInTheDocument();
+    expect(screen.getByText('Сетка цен: Большой зал')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Добавить тариф' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    expect(await within(dialog).findByText('Укажите цену')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Выходные' }));
+    await user.type(within(dialog).getByLabelText(/Цена за час/), '2500');
+    await user.type(within(dialog).getByLabelText(/Название/), 'Выходные');
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('POST', apiPaths.priceRules(BID))).toHaveLength(1));
+    expect(api.callsTo('POST', apiPaths.priceRules(BID))[0]!.body).toEqual({
+      name: 'Выходные',
+      hall_id: null,
+      weekdays: [6, 7],
+      time_from: '18:00',
+      time_to: '23:00',
+      price_per_hour: 250_000,
+      priority: 0,
+    });
+  });
+
+  it('calculator asks the server for a quote and shows the breakdown, including promo errors', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`POST ${apiPaths.adminQuote(BID)}`]: (req) => {
+        const b = req.body as { promo_code?: string };
+        return ok({
+          hall_id: HALL_A,
+          starts_at: 'x',
+          ends_at: 'y',
+          duration_min: 120,
+          breakdown: breakdown(420_000),
+          total: 420_000,
+          promo_error: b.promo_code ? 'Промокод не найден' : null,
+        });
+      },
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/pricing', <PricingPage />, `/admin/${BID}/pricing?tab=calculator`);
+    expect(await screen.findByTestId('price-total')).toHaveTextContent(/4\s200/);
+    const body = api.callsTo('POST', apiPaths.adminQuote(BID))[0]!.body as {
+      starts_at: string;
+      ends_at: string;
+    };
+    expect(new Date(body.ends_at).getTime() - new Date(body.starts_at).getTime()).toBe(120 * 60_000);
+    await user.type(screen.getByLabelText('Промокод'), 'nope');
+    expect(await screen.findByText('Промокод не найден')).toBeInTheDocument();
+  });
+
+  it('promo codes: percent XOR amount and dates in business timezone', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.promoCodes(BID)}`]: () => ok({ items: [] }),
+      [`POST ${apiPaths.promoCodes(BID)}`]: (req) => ({
+        status: 201,
+        body: { id: 'p', used_count: 0, ...(req.body as object) },
+      }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/pricing', <PricingPage />, `/admin/${BID}/pricing?tab=promo`);
+    expect(await screen.findByText('Промокодов нет')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Добавить промокод' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/Код/), 'spring');
+    await user.click(within(dialog).getByText('Сумма'));
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    expect(await within(dialog).findByText('Укажите сумму скидки')).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText(/Скидка, ₽/), '500');
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('POST', apiPaths.promoCodes(BID))).toHaveLength(1));
+    expect(api.callsTo('POST', apiPaths.promoCodes(BID))[0]!.body).toMatchObject({
+      code: 'SPRING',
+      percent: null,
+      amount: 50_000,
+      valid_from: null,
+      valid_to: null,
+      max_uses: null,
+    });
+  });
+});
+
+describe('IntegrationsPage', () => {
+  const endpoint = {
+    id: EP,
+    name: 'amoCRM',
+    url: 'http://mock-crm:4000/webhooks/hall-booking',
+    event_types: ['booking.created', 'booking.updated', 'booking.cancelled'],
+    is_active: true,
+    secret_preview: 'whsec_ab12…',
+    inbound_url: `http://localhost:8080/api/v1/integrations/inbound/${EP}`,
+    created_at: '2029-01-01T00:00:00Z',
+    updated_at: '2029-01-01T00:00:00Z',
+  };
+
+  it('endpoint card: reveal secret fills the signed curl example', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.endpointSecret(BID, EP)}`]: () => ok({ ...endpoint, secret: 'whsec_full_secret' }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
+    expect(await screen.findByDisplayValue('whsec_ab12…')).toBeInTheDocument();
+    expect(screen.getByDisplayValue(endpoint.inbound_url)).toBeInTheDocument();
+    await user.click(screen.getByText('Пример входящего запроса (curl)'));
+    expect(screen.getByText(/SECRET='<SECRET>'/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Показать секрет' }));
+    expect(await screen.findByDisplayValue('whsec_full_secret')).toBeInTheDocument();
+    expect(screen.getByText(/SECRET='whsec_full_secret'/)).toBeInTheDocument();
+    expect(api.callsTo('GET', apiPaths.endpointSecret(BID, EP))).toHaveLength(1);
+  });
+
+  it('create endpoint validates URL and events', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [] }),
+      [`POST ${apiPaths.endpoints(BID)}`]: () => ({ status: 201, body: { ...endpoint, secret: 's' } }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
+    await user.click(await screen.findByRole('button', { name: 'Подключить систему' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/URL для вебхуков/), 'ftp://x');
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    expect(await within(dialog).findByText(/Нужен адрес вида/)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Мок CRM (docker)' }));
+    await user.click(within(dialog).getByLabelText(/Изменение/));
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('POST', apiPaths.endpoints(BID))).toHaveLength(1));
+    expect(api.callsTo('POST', apiPaths.endpoints(BID))[0]!.body).toEqual({
+      name: 'amoCRM',
+      url: 'http://mock-crm:4000/webhooks/hall-booking',
+      event_types: ['booking.created', 'booking.cancelled'],
+      is_active: true,
+    });
+  });
+
+  it('deliveries log shows failures and retries dead deliveries', async () => {
+    const delivery = {
+      id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      endpoint_id: EP,
+      endpoint_name: 'amoCRM',
+      event_id: '99999999-9999-4999-8999-999999999999',
+      event_type: 'booking.created',
+      booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
+      status: 'dead',
+      attempts: 8,
+      next_attempt_at: null,
+      last_attempt_at: '2029-01-01T00:00:00Z',
+      last_status_code: 500,
+      last_error: 'HTTP 500',
+      delivered_at: null,
+      created_at: '2029-01-01T00:00:00Z',
+    };
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.deliveries(BID)}`]: () => ok({ items: [delivery] }),
+      [`POST ${apiPaths.deliveryRetry(BID, delivery.id)}`]: () => ok({ ...delivery, status: 'pending' }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=deliveries`);
+    expect((await screen.findAllByText(/HTTP 500/)).length).toBeGreaterThan(0);
+    expect(screen.getByRole('table')).toHaveTextContent('Не доставлено');
+    await user.click(screen.getByRole('button', { name: 'Повторить' }));
+    await waitFor(() =>
+      expect(api.callsTo('POST', apiPaths.deliveryRetry(BID, delivery.id))).toHaveLength(1),
+    );
+  });
+
+  it('API key is shown once after creation with a usage example', async () => {
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.apiKeys(BID)}`]: () => ok({ items: [] }),
+      [`POST ${apiPaths.apiKeys(BID)}`]: () => ({
+        status: 201,
+        body: {
+          api_key: {
+            id: 'k',
+            name: 'CRM',
+            key_prefix: 'hbk_abcd',
+            created_at: '2029-01-01T00:00:00Z',
+            last_used_at: null,
+            revoked_at: null,
+          },
+          key: 'hbk_abcd_secret',
+        },
+      }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=api-keys`);
+    await user.click(await screen.findByRole('button', { name: 'Создать ключ' }));
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Создать' }));
+    expect(await screen.findByDisplayValue('hbk_abcd_secret')).toBeInTheDocument();
+    expect(screen.getByText(/больше не сможем его показать/)).toBeInTheDocument();
+    expect(screen.getByText(/Idempotency-Key/, { selector: 'pre' })).toBeInTheDocument();
+  });
+});
+
+describe('SettingsPage', () => {
+  it('checks slug availability and saves settings', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.locations(BID)}`]: () =>
+        ok({ items: [{ id: LOC, name: 'Основная', address: null, halls_count: 2 }] }),
+      [`GET ${apiPaths.slugCheck}`]: (req) =>
+        ok({ slug: req.query.get('slug'), valid: true, available: req.query.get('slug') !== 'taken' }),
+      [`PATCH ${apiPaths.business(BID)}`]: (req) => ok(business(req.body as object)),
+      [`GET ${apiPaths.me}`]: () => ok({ user: { id: BID, phone: '+7', name: null }, memberships: [] }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/settings', <SettingsPage />, `/admin/${BID}/settings`);
+    const slug = await screen.findByLabelText(/Адрес публичной ссылки/);
+    expect(screen.getByRole('button', { name: 'Сохранить' })).toBeDisabled();
+    await user.clear(slug);
+    await user.type(slug, 'taken');
+    expect(await screen.findByText('Этот адрес уже занят')).toBeInTheDocument();
+    await user.clear(slug);
+    await user.type(slug, 'new-slug');
+    expect(await screen.findByLabelText('Адрес свободен')).toBeInTheDocument();
+    const policy = screen.getByLabelText(/Отмена клиентом/);
+    await user.clear(policy);
+    await user.type(policy, '24');
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('PATCH', apiPaths.business(BID))).toHaveLength(1));
+    expect(api.callsTo('PATCH', apiPaths.business(BID))[0]!.body).toEqual({
+      name: 'Студия',
+      slug: 'new-slug',
+      timezone: 'Europe/Moscow',
+      cancel_policy_hours: 24,
+    });
+    // the last location with halls cannot be deleted
+    expect(screen.getByRole('button', { name: 'Удалить локацию' })).toBeDisabled();
+  });
+});
+
+describe('AnalyticsPage', () => {
+  const m = (over: Partial<AnalyticsMetrics> = {}): AnalyticsMetrics => ({
+    revenue: 0,
+    paid_revenue: 0,
+    bookings_count: 0,
+    cancelled_count: 0,
+    booked_minutes: 0,
+    open_minutes: 840,
+    utilization: 0,
+    ...over,
+  });
+
+  it('shows KPIs, per-hall utilization and requests the selected period', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.analytics(BID)}`]: (req) =>
+        ok({
+          from: req.query.get('from'),
+          to: req.query.get('to'),
+          timezone: 'Europe/Moscow',
+          totals: m({
+            revenue: 1_000_000,
+            paid_revenue: 400_000,
+            bookings_count: 4,
+            booked_minutes: 420,
+            utilization: 0.5,
+          }),
+          by_hall: [
+            {
+              ...m({ revenue: 1_000_000, utilization: 0.5, booked_minutes: 420 }),
+              hall_id: HALL_A,
+              hall_name: 'Большой зал',
+            },
+          ],
+          by_day: [
+            { ...m({ revenue: 600_000 }), date: '2030-01-01' },
+            { ...m({ revenue: 400_000 }), date: '2030-01-02' },
+          ],
+        }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/analytics', <AnalyticsPage />, `/admin/${BID}/analytics`);
+    expect(await screen.findByTestId('kpi-Выручка')).toHaveTextContent(/10\s000/);
+    expect(screen.getByTestId('kpi-Загрузка залов')).toHaveTextContent('50%');
+    expect(screen.getByTestId('kpi-Средний чек')).toHaveTextContent(/2\s500/);
+    expect(screen.getByLabelText('Загрузка Большой зал')).toBeInTheDocument();
+    expect(screen.getAllByTestId('day-bar').length).toBeGreaterThanOrEqual(2);
+    const first = api.callsTo('GET', apiPaths.analytics(BID))[0]!;
+    await user.click(screen.getByRole('button', { name: '7 дней' }));
+    await waitFor(() => expect(api.callsTo('GET', apiPaths.analytics(BID)).length).toBe(2));
+    expect(api.callsTo('GET', apiPaths.analytics(BID))[1]!.query.get('from')).not.toBe(
+      first.query.get('from'),
+    );
+  });
+});
+
+describe('AdminLayout', () => {
+  it('shows a friendly message for a business the user has no access to', async () => {
+    mockApi({ [`GET ${apiPaths.business(BID)}`]: () => apiError(404, 'NOT_FOUND', 'Не найдено') });
+    renderAt('/admin/:bid/*', <AdminLayout />, `/admin/${BID}/calendar`);
+    expect(await screen.findByText('Бизнес не найден или у вас нет к нему доступа')).toBeInTheDocument();
+  });
+
+  it('shows navigation and the public link', async () => {
+    mockApi({ [`GET ${apiPaths.business(BID)}`]: () => ok(business()) });
+    renderAt('/admin/:bid/*', <AdminLayout />, `/admin/${BID}/calendar`);
+    expect(await screen.findByText('/b/studio')).toBeInTheDocument();
+    for (const label of ['Календарь', 'Залы', 'Тарифы', 'Интеграции', 'Аналитика', 'Настройки'])
+      expect(screen.getByRole('link', { name: label })).toBeInTheDocument();
+  });
+});

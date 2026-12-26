@@ -16,6 +16,9 @@ const EnvSchema = z.object({
   WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),
   WEBHOOK_BACKOFF_BASE_MS: z.coerce.number().int().positive().default(10_000),
   MOCK_CRM_WEBHOOK_URL: z.string().default('http://localhost:4000/webhooks/hall-booking'),
+  /** Demo-only shared values: the seeded endpoint and the mock CRM (same env) use them, so the loop works OOTB. */
+  MOCK_CRM_WEBHOOK_SECRET: z.string().min(16).default('whsec_demo_mock_crm_not_a_real_secret'),
+  MOCK_CRM_ENDPOINT_ID: z.uuid().default('7d1f0c4e-2b8a-4c3d-9e5f-6a7b8c9d0e1f'),
 });
 
 export type Config = z.infer<typeof EnvSchema>;

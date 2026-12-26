@@ -1,0 +1,150 @@
+.scroller {
+  overflow: auto;
+  max-height: calc(100vh - 210px);
+  min-height: 320px;
+  border: 1px solid var(--mantine-color-gray-3);
+  border-radius: var(--mantine-radius-md);
+  background: var(--mantine-color-white);
+}
+
+.grid {
+  display: grid;
+  position: relative;
+  min-width: max-content;
+}
+
+.corner,
+.hallHeader {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--mantine-color-white);
+  border-bottom: 1px solid var(--mantine-color-gray-3);
+  height: 48px;
+  padding: 6px 8px;
+}
+
+.corner {
+  left: 0;
+  z-index: 4;
+}
+
+.hallHeader {
+  border-left: 1px solid var(--mantine-color-gray-2);
+  overflow: hidden;
+}
+
+.timeCol {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--mantine-color-white);
+  border-right: 1px solid var(--mantine-color-gray-3);
+}
+
+.timeLabel {
+  position: absolute;
+  right: 6px;
+  transform: translateY(-50%);
+  font-size: 11px;
+  color: var(--mantine-color-dimmed);
+  font-variant-numeric: tabular-nums;
+}
+
+.column {
+  position: relative;
+  border-left: 1px solid var(--mantine-color-gray-2);
+}
+
+.cell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid var(--mantine-color-gray-1);
+  font-size: 11px;
+  padding: 2px 6px;
+  color: transparent;
+}
+
+.cellHour {
+  border-top: 1px solid var(--mantine-color-gray-3);
+}
+
+.free {
+  cursor: pointer;
+  background: var(--mantine-color-white);
+}
+
+.free:hover,
+.free:focus-visible {
+  background: var(--mantine-color-indigo-0);
+  color: var(--mantine-color-indigo-7);
+  outline: none;
+}
+
+.closed {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--mantine-color-gray-1),
+    var(--mantine-color-gray-1) 4px,
+    var(--mantine-color-gray-0) 4px,
+    var(--mantine-color-gray-0) 8px
+  );
+}
+
+.past {
+  background: var(--mantine-color-gray-0);
+}
+
+.busy {
+  background: var(--mantine-color-gray-0);
+}
+
+.booking {
+  position: absolute;
+  border-radius: 6px;
+  padding: 3px 6px;
+  overflow: hidden;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.3;
+  border-left: 3px solid;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  z-index: 1;
+  text-align: left;
+}
+
+.booking:hover {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  z-index: 2;
+}
+
+.confirmed {
+  background: var(--mantine-color-indigo-1);
+  border-color: var(--mantine-color-indigo-6);
+  color: var(--mantine-color-indigo-9);
+}
+
+.pending {
+  background: var(--mantine-color-yellow-1);
+  border-color: var(--mantine-color-yellow-6);
+  color: var(--mantine-color-yellow-9);
+}
+
+.cancelled {
+  background: var(--mantine-color-gray-1);
+  border-color: var(--mantine-color-gray-5);
+  color: var(--mantine-color-gray-6);
+  text-decoration: line-through;
+  opacity: 0.8;
+}
+
+.nowLine {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 2px solid var(--mantine-color-red-6);
+  z-index: 2;
+  pointer-events: none;
+}

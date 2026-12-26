@@ -178,8 +178,9 @@ describe('backend smoke', () => {
     expect(count.n).toBeGreaterThan(0);
   });
 
-  it('worker stub ticks', async () => {
+  it('worker ticks (outbox events without endpoints are just marked dispatched)', async () => {
     const worker = createWorker({ db: ctx.db, config: ctx.config, logger: pino({ level: 'silent' }) });
-    await expect(worker.tick()).resolves.toMatchObject({ dispatched: 0 });
+    await expect(worker.tick()).resolves.toMatchObject({ delivered: 0, failed: 0, dead: 0 });
+    await expect(worker.tick()).resolves.toEqual({ dispatched: 0, delivered: 0, failed: 0, dead: 0 });
   });
 });

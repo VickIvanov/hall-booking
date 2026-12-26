@@ -1,0 +1,347 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Route, Routes } from 'react-router-dom';
+import {
+  apiPaths,
+  formatRub as formatRubRaw,
+  type ClientCreateBookingBody,
+  type QuoteBody,
+} from '@hb/shared';
+import { setToken } from '../api/client';
+import { renderWithProviders } from '../test/render';
+import { BusinessPage } from './BusinessPage';
+import {
+  apiError,
+  at,
+  business,
+  DATE,
+  HALL2_ID,
+  HALL_ID,
+  hallAvailability,
+  json,
+  makeSlots,
+  ME,
+  mockApi,
+  myBooking,
+  quoteFor,
+  type Route as ApiRoute,
+} from './test-utils';
+
+const SLUG = 'test';
+/** formatRub with plain spaces: testing-library normalizes element text (NBSP → space) but not the expectation. */
+const formatRub = (kopecks: number) => formatRubRaw(kopecks).replace(/\s/g, ' ');
+const SLOTS = makeSlots('09:00', '13:00', { unavailable: ['11:00'] });
+
+function baseRoutes(overrides: Partial<Record<'availability' | 'create' | 'me', ApiRoute['handler']>> = {}) {
+  const routes: ApiRoute[] = [
+    { method: 'GET', path: apiPaths.publicBusiness(SLUG), handler: () => json(business()) },
+    {
+      method: 'GET',
+      path: apiPaths.publicAvailability(SLUG),
+      handler:
+        overrides.availability ??
+        (({ url }) =>
+          json({
+            date: url.searchParams.get('date'),
+            timezone: 'Europe/Moscow',
+            halls: [hallAvailability(HALL_ID, SLOTS), hallAvailability(HALL2_ID, [])],
+          })),
+    },
+    {
+      method: 'POST',
+      path: apiPaths.publicQuote(SLUG),
+      handler: ({ body }) => json(quoteFor(body as QuoteBody)),
+    },
+    {
+      method: 'POST',
+      path: apiPaths.publicBookings(SLUG),
+      handler:
+        overrides.create ??
+        (({ body }) => {
+          const b = body as ClientCreateBookingBody;
+          return json(myBooking({ starts_at: b.starts_at, ends_at: b.ends_at, total_price: 300000 }), 201);
+        }),
+    },
+    { method: 'GET', path: apiPaths.me, handler: overrides.me ?? (() => json(ME)) },
+    { method: 'POST', path: apiPaths.otpRequest, handler: () => json({ ok: true, dev_code_hint: '0000' }) },
+    {
+      method: 'POST',
+      path: apiPaths.otpVerify,
+      handler: () =>
+        json({ token: 'new-token', expires_at: '2031-01-01T00:00:00Z', user: ME.user, is_new_user: false }),
+    },
+  ];
+  return routes;
+}
+
+function renderPage(path = `/b/${SLUG}?date=${DATE}`) {
+  return renderWithProviders(
+    <Routes>
+      <Route path="/b/:slug" element={<BusinessPage />} />
+      <Route path="/me" element={<div>Кабинет</div>} />
+    </Routes>,
+    { route: path },
+  );
+}
+
+const slot = (hm: string) => screen.findByTestId(`slot-${hm}`);
+
+async function selectTenToNoon(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await slot('10:00'));
+  await user.click(await slot('10:30'));
+  // 10:00–11:00, then «Продолжить» opens the booking drawer (mobile layout in jsdom).
+  const bar = await screen.findByTestId('selection-bar');
+  expect(bar).toHaveTextContent('10:00–11:00 · 1 ч');
+  return bar;
+}
+
+beforeEach(() => {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('BusinessPage /b/:slug', () => {
+  it('shows business info, halls with price and day status, and the availability grid', async () => {
+    mockApi(baseRoutes());
+    renderPage();
+    expect(await screen.findByRole('heading', { name: 'Студия Тест' })).toBeInTheDocument();
+    expect(screen.getByText('ул. Тестовая, 1')).toBeInTheDocument();
+    expect(screen.getByText(/не позднее чем за 24 часа до начала/)).toBeInTheDocument();
+
+    const halls = screen.getByRole('radiogroup', { name: 'Зал' });
+    expect(within(halls).getByRole('radio', { name: /Большой зал/ })).toHaveAttribute('aria-checked', 'true');
+    expect(await within(halls).findByText('Есть время')).toBeInTheDocument();
+    expect(within(halls).getByText('Закрыто')).toBeInTheDocument();
+    expect(within(halls).getByText(`${formatRub(150000)}/ч`)).toBeInTheDocument();
+
+    expect(await slot('09:00')).toBeEnabled();
+    expect(await slot('11:00')).toBeDisabled();
+  });
+
+  it('requests availability for the selected date and switches date via the day strip', async () => {
+    const { calls } = mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+    await slot('09:00');
+    expect(
+      calls.some((c) => c.path === apiPaths.publicAvailability(SLUG) && c.search === `?date=${DATE}`),
+    ).toBe(true);
+    const days = screen.getByRole('radiogroup', { name: 'Дата' });
+    const selectedDay = within(days).getByRole('radio', { checked: true });
+    expect(selectedDay).toHaveAccessibleName(/15 января/);
+
+    // Select a time, then switch to another day: the selection is dropped and that day is loaded.
+    await user.click(await slot('09:00'));
+    expect(screen.getByTestId('selection-bar')).toBeInTheDocument();
+    const [firstDay] = within(days).getAllByRole('radio');
+    await user.click(firstDay!);
+    expect(firstDay).toHaveAttribute('aria-checked', 'true');
+    await waitFor(() =>
+      expect(
+        calls.some((c) => c.path === apiPaths.publicAvailability(SLUG) && c.search !== `?date=${DATE}`),
+      ).toBe(true),
+    );
+    expect(screen.queryByTestId('selection-bar')).not.toBeInTheDocument();
+  });
+
+  it('switching to a closed hall shows an empty state', async () => {
+    mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+    await slot('09:00');
+    await user.click(screen.getByRole('radio', { name: /Малый зал/ }));
+    expect(await screen.findByText(/В этот день зал не работает/)).toBeInTheDocument();
+  });
+
+  it('guest: selection → live quote → inline phone login → confirm → success', async () => {
+    const { calls } = mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+
+    const bar = await selectTenToNoon(user);
+    await user.click(await slot('11:30')); // busy 11:00 in between → new selection from 11:30
+    expect(bar).toHaveTextContent('11:30–12:30 · 1 ч');
+    await user.click(await slot('10:00'));
+    await user.click(await slot('10:30'));
+    expect(screen.getByTestId('selection-bar')).toHaveTextContent(`≈ ${formatRub(150000)}`);
+    await user.click(within(screen.getByTestId('selection-bar')).getByRole('button', { name: 'Продолжить' }));
+
+    const drawer = await screen.findByRole('dialog');
+    expect(await within(drawer).findByTestId('price-breakdown')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(150000));
+    expect(within(drawer).getByText('Войдите, чтобы забронировать')).toBeInTheDocument();
+
+    const quote = calls.find((c) => c.path === apiPaths.publicQuote(SLUG));
+    expect(quote?.body).toEqual({ hall_id: HALL_ID, starts_at: at('10:00'), ends_at: at('11:00') });
+
+    await user.type(within(drawer).getByLabelText(/Номер телефона/), '+79990000001');
+    await user.click(within(drawer).getByRole('button', { name: 'Получить код' }));
+    expect(await within(drawer).findByText(/введите 0000/)).toBeInTheDocument();
+    await user.keyboard('0000');
+
+    const confirm = await within(drawer).findByRole('button', { name: /Забронировать за/ });
+    expect(screen.getByTestId('duration')).toHaveTextContent('1 ч');
+    await user.click(confirm);
+
+    expect(await screen.findByTestId('booking-success')).toHaveTextContent('Зал забронирован');
+    const create = calls.find((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG));
+    expect(create?.body).toEqual({
+      hall_id: HALL_ID,
+      starts_at: at('10:00'),
+      ends_at: at('11:00'),
+      comment: null,
+    });
+    expect(screen.getByRole('link', { name: 'Мои бронирования' })).toHaveAttribute('href', '/me');
+  });
+
+  it('signed-in user: duration stepper, promo code, comment and confirm', async () => {
+    setToken('tkn');
+    const { calls } = mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    const plus = within(drawer).getByRole('button', { name: 'Увеличить длительность' });
+    const minus = within(drawer).getByRole('button', { name: 'Уменьшить длительность' });
+    expect(minus).toBeDisabled();
+    await user.click(plus);
+    await user.click(plus);
+    expect(within(drawer).getByTestId('duration')).toHaveTextContent('2 ч');
+    expect(plus).toBeDisabled(); // 11:00 is busy
+    expect(within(drawer).getByText(/продлить нельзя/)).toBeInTheDocument();
+    await waitFor(() => expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(300000)));
+
+    await user.type(within(drawer).getByLabelText('Промокод'), 'sale10');
+    await user.click(within(drawer).getByRole('button', { name: 'Применить' }));
+    await waitFor(() => expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(270000)));
+    expect(within(drawer).getByText(/Промокод SALE10/)).toBeInTheDocument();
+
+    await user.type(within(drawer).getByLabelText('Комментарий'), 'Нужна колонка');
+    await user.click(within(drawer).getByRole('button', { name: /Забронировать/ }));
+    await screen.findByTestId('booking-success');
+    const create = calls.find((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG));
+    expect(create?.body).toEqual({
+      hall_id: HALL_ID,
+      starts_at: at('09:00'),
+      ends_at: at('11:00'),
+      comment: 'Нужна колонка',
+      promo_code: 'SALE10',
+    });
+  });
+
+  it('invalid promo code shows the server message and keeps the price', async () => {
+    setToken('tkn');
+    mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    await user.type(within(drawer).getByLabelText('Промокод'), 'NOPE');
+    await user.click(within(drawer).getByRole('button', { name: 'Применить' }));
+    expect(await within(drawer).findByText('Промокод не найден')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(150000));
+  });
+
+  it('asks for a name when the account has none and sends it', async () => {
+    setToken('tkn');
+    const { calls } = mockApi(baseRoutes({ me: () => json({ ...ME, user: { ...ME.user, name: null } }) }));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    const submit = await within(drawer).findByRole('button', { name: /Забронировать/ });
+    expect(submit).toBeDisabled();
+    await user.type(within(drawer).getByLabelText(/Ваше имя/), 'Ольга');
+    await user.click(submit);
+    await screen.findByTestId('booking-success');
+    const create = calls.find((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG));
+    expect(create?.body).toMatchObject({ client_name: 'Ольга' });
+  });
+
+  it('slot taken meanwhile (409): tells the user, refreshes availability and drops the selection', async () => {
+    setToken('tkn');
+    let taken = false;
+    const { calls } = mockApi(
+      baseRoutes({
+        create: () => {
+          taken = true;
+          return apiError(409, 'SLOT_TAKEN', 'Это время уже занято');
+        },
+        availability: () =>
+          json({
+            date: DATE,
+            timezone: 'Europe/Moscow',
+            halls: [
+              hallAvailability(
+                HALL_ID,
+                makeSlots('09:00', '13:00', { unavailable: taken ? ['09:00', '09:30', '11:00'] : ['11:00'] }),
+              ),
+            ],
+          }),
+      }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    await user.click(await within(drawer).findByRole('button', { name: /Забронировать/ }));
+
+    expect(await screen.findByText('Время уже занято')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('selection-bar')).not.toBeInTheDocument());
+    await waitFor(async () => expect(await slot('09:00')).toBeDisabled());
+    expect(calls.filter((c) => c.path === apiPaths.publicAvailability(SLUG)).length).toBeGreaterThanOrEqual(
+      2,
+    );
+    expect(screen.queryByTestId('booking-success')).not.toBeInTheDocument();
+  });
+
+  it('other booking errors are shown inside the form', async () => {
+    setToken('tkn');
+    mockApi(baseRoutes({ create: () => apiError(422, 'OUTSIDE_WORKING_HOURS', 'Зал в это время закрыт') }));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    await user.click(await within(drawer).findByRole('button', { name: /Забронировать/ }));
+    expect(await within(drawer).findByText('Зал в это время закрыт')).toBeInTheDocument();
+  });
+
+  it('unknown slug → friendly 404', async () => {
+    mockApi([
+      {
+        method: 'GET',
+        path: apiPaths.publicBusiness('nope'),
+        handler: () => apiError(404, 'NOT_FOUND', 'Не найдено'),
+      },
+    ]);
+    renderPage('/b/nope');
+    expect(await screen.findByText('Страница не найдена')).toBeInTheDocument();
+  });
+
+  it('business without halls shows that online booking is unavailable', async () => {
+    mockApi([
+      { method: 'GET', path: apiPaths.publicBusiness(SLUG), handler: () => json(business({ halls: [] })) },
+    ]);
+    renderPage();
+    expect(await screen.findByText(/нет открытых залов/)).toBeInTheDocument();
+  });
+
+  it('a date in the past in the URL falls back to today', async () => {
+    const { calls } = mockApi(baseRoutes());
+    renderPage(`/b/${SLUG}?date=2001-01-01`);
+    await screen.findByRole('heading', { name: 'Студия Тест' });
+    await waitFor(() => expect(calls.some((c) => c.path === apiPaths.publicAvailability(SLUG))).toBe(true));
+    const call = calls.find((c) => c.path === apiPaths.publicAvailability(SLUG));
+    expect(call?.search).not.toContain('2001-01-01');
+  });
+});

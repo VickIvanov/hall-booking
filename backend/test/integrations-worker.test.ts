@@ -1,0 +1,359 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { apiPaths, WebhookPayload } from '@hb/shared';
+import { verifySignature } from '@hb/shared/webhook-signature';
+import { computeBackoffMs, MAX_BACKOFF_MS } from '../src/modules/integrations/delivery';
+import { createTestContext, type TestContext } from './helpers';
+import {
+  cancel,
+  editComment,
+  fakeFetch,
+  makeBooking,
+  makeWorker,
+  resetWorkerState,
+  runUntilIdle,
+  SECRET,
+  setupIntegration,
+} from './integrations-fixtures';
+
+let ctx: TestContext;
+beforeAll(async () => {
+  ctx = await createTestContext();
+});
+afterAll(async () => {
+  await ctx?.close();
+});
+beforeEach(async () => {
+  await resetWorkerState(ctx.db);
+});
+
+async function deliveriesOf(endpointId: string) {
+  return ctx.db
+    .selectFrom('webhook_deliveries')
+    .selectAll()
+    .where('endpoint_id', '=', endpointId)
+    .orderBy('event_seq')
+    .execute();
+}
+
+describe('computeBackoffMs', () => {
+  it('doubles per attempt with ±20% jitter and a cap', () => {
+    expect(computeBackoffMs(1, 10_000, () => 0.5)).toBe(10_000);
+    expect(computeBackoffMs(2, 10_000, () => 0.5)).toBe(20_000);
+    expect(computeBackoffMs(4, 10_000, () => 0.5)).toBe(80_000);
+    expect(computeBackoffMs(1, 10_000, () => 0)).toBe(8_000);
+    expect(computeBackoffMs(1, 10_000, () => 1)).toBe(12_000);
+    expect(computeBackoffMs(40, 10_000, () => 0.5)).toBe(MAX_BACKOFF_MS);
+  });
+});
+
+describe('webhook worker', () => {
+  it('fans out to subscribed active endpoints with signed, schema-valid payloads in order', async () => {
+    const s = await setupIntegration(ctx);
+    const onlyCancel = await ctx.db
+      .insertInto('integration_endpoints')
+      .values({
+        business_id: s.business.id,
+        name: 'only cancel',
+        url: 'http://other.test/hook',
+        secret: 'whsec_other_secret_value',
+        event_types: ['booking.cancelled'],
+      })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    const inactive = await ctx.db
+      .insertInto('integration_endpoints')
+      .values({
+        business_id: s.business.id,
+        name: 'off',
+        url: 'http://off.test/hook',
+        secret: 'whsec_off_secret_value_',
+        is_active: false,
+      })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+
+    const booking = await makeBooking(ctx.db, s.business, s.hall.id);
+    await editComment(ctx.db, s.business, booking.id, 'комментарий');
+    await cancel(ctx.db, s.business, booking.id);
+
+    const { fetch, requests } = fakeFetch();
+    await runUntilIdle(makeWorker(ctx, { fetch }));
+
+    const toMain = requests.filter((r) => r.url === 'http://crm.test/webhooks');
+    expect(toMain.map((r) => r.payload.type)).toEqual([
+      'booking.created',
+      'booking.updated',
+      'booking.cancelled',
+    ]);
+    expect(requests.filter((r) => r.url === 'http://other.test/hook').map((r) => r.payload.type)).toEqual([
+      'booking.cancelled',
+    ]);
+    expect(requests.some((r) => r.url === 'http://off.test/hook')).toBe(false);
+    expect(await deliveriesOf(inactive.id)).toHaveLength(0);
+
+    for (const r of toMain) {
+      expect(WebhookPayload.parse(r.payload)).toBeTruthy();
+      expect(r.headers['x-webhook-id']).toBe(r.payload.id);
+      expect(r.headers['x-webhook-event']).toBe(r.payload.type);
+      expect(r.headers['content-type']).toBe('application/json');
+      expect(
+        verifySignature({
+          secret: SECRET,
+          rawBody: r.body,
+          timestamp: r.headers['x-webhook-timestamp'],
+          signature: r.headers['x-webhook-signature'],
+        }),
+      ).toEqual({ ok: true });
+      // A wrong secret must not verify.
+      expect(
+        verifySignature({
+          secret: 'whsec_wrong',
+          rawBody: r.body,
+          timestamp: r.headers['x-webhook-timestamp'],
+          signature: r.headers['x-webhook-signature'],
+        }).ok,
+      ).toBe(false);
+      expect(r.payload.business_id).toBe(s.business.id);
+      expect(r.payload.data.booking.id).toBe(booking.id);
+      expect(r.payload.source).toBe('admin');
+      expect('price_breakdown' in r.payload.data.booking).toBe(false);
+    }
+    expect(toMain[1]!.payload.data.previous).toEqual({ comment: null });
+    expect(toMain[2]!.payload.data.booking.status).toBe('cancelled');
+    expect(toMain[2]!.payload.data.previous).toMatchObject({ status: 'confirmed' });
+
+    const ds = await deliveriesOf(s.endpoint.id);
+    expect(ds.map((d) => [d.status, d.attempts, d.last_status_code])).toEqual([
+      ['delivered', 1, 200],
+      ['delivered', 1, 200],
+      ['delivered', 1, 200],
+    ]);
+    expect(ds.every((d) => d.delivered_at !== null)).toBe(true);
+    expect((await deliveriesOf(onlyCancel.id)).map((d) => d.event_type)).toEqual(['booking.cancelled']);
+
+    // Every outbox event is marked dispatched; re-running is a no-op (idempotent fan-out).
+    const undispatched = await ctx.db
+      .selectFrom('outbox_events')
+      .select('id')
+      .where('dispatched_at', 'is', null)
+      .execute();
+    expect(undispatched).toHaveLength(0);
+    const again = await makeWorker(ctx, { fetch }).tick();
+    expect(again).toEqual({ dispatched: 0, delivered: 0, failed: 0, dead: 0 });
+  });
+
+  it('retries failures with exponential backoff, then delivers', async () => {
+    const s = await setupIntegration(ctx);
+    await makeBooking(ctx.db, s.business, s.hall.id);
+    let now = new Date('2031-06-01T00:00:00Z');
+    const { fetch, requests } = fakeFetch((_r, n) => (n <= 2 ? 503 : 200));
+    const worker = makeWorker(ctx, { fetch, now: () => now });
+
+    expect(await worker.tick()).toMatchObject({ dispatched: 1, failed: 1 });
+    let [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'failed', attempts: 1, last_status_code: 503 });
+    expect(d!.last_error).toMatch(/^HTTP 503/);
+    expect(d!.next_attempt_at.getTime() - now.getTime()).toBe(10_000); // base · 2^0, jitter factor 1.0
+
+    // Not due yet → nothing happens.
+    expect(await worker.tick()).toEqual({ dispatched: 0, delivered: 0, failed: 0, dead: 0 });
+
+    now = new Date(now.getTime() + 10_000);
+    expect(await worker.tick()).toMatchObject({ failed: 1 });
+    [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'failed', attempts: 2 });
+    expect(d!.next_attempt_at.getTime() - now.getTime()).toBe(20_000);
+
+    now = new Date(now.getTime() + 20_000);
+    expect(await worker.tick()).toMatchObject({ delivered: 1 });
+    [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'delivered', attempts: 3, last_status_code: 200, last_error: null });
+    // Same event id and byte-identical body on every attempt (consumer dedupes on it).
+    expect(new Set(requests.map((r) => r.headers['x-webhook-id'])).size).toBe(1);
+    expect(new Set(requests.map((r) => r.body)).size).toBe(1);
+  });
+
+  it('marks a delivery dead after max attempts; manual retry re-sends it', async () => {
+    const s = await setupIntegration(ctx);
+    const booking = await makeBooking(ctx.db, s.business, s.hall.id);
+    let now = new Date('2031-07-01T00:00:00Z');
+    let healthy = false;
+    const { fetch, requests } = fakeFetch(() => (healthy ? 200 : 500));
+    const worker = makeWorker(ctx, { fetch, now: () => now, config: { WEBHOOK_MAX_ATTEMPTS: 3 } });
+
+    for (let i = 0; i < 3; i += 1) {
+      await worker.tick();
+      now = new Date(now.getTime() + 3_600_000);
+    }
+    let [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'dead', attempts: 3 });
+    await worker.tick();
+    expect(requests).toHaveLength(3); // dead → no more automatic attempts
+
+    // Delivery log shows it; manual retry via API.
+    const list = await ctx.app.inject({
+      method: 'GET',
+      url: `${apiPaths.deliveries(s.business.id)}?status=dead&booking_id=${booking.id}`,
+      headers: s.owner.headers,
+    });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().items).toHaveLength(1);
+    expect(list.json().items[0]).toMatchObject({ id: d!.id, status: 'dead', next_attempt_at: null });
+
+    healthy = true;
+    const retry = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.deliveryRetry(s.business.id, d!.id),
+      headers: s.owner.headers,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().status).toBe('pending');
+    // The API used the real clock; make the worker clock catch up.
+    now = new Date(Math.max(now.getTime(), Date.now()) + 1000);
+    expect(await worker.tick()).toMatchObject({ delivered: 1 });
+    [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'delivered', attempts: 4 });
+
+    const again = await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.deliveryRetry(s.business.id, d!.id),
+      headers: s.owner.headers,
+    });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error.code).toBe('INVALID_TRANSITION');
+  });
+
+  it('a manual retry of a dead delivery gets one attempt and goes back to dead on failure', async () => {
+    const s = await setupIntegration(ctx);
+    await makeBooking(ctx.db, s.business, s.hall.id);
+    let now = new Date('2031-07-15T00:00:00Z');
+    const { fetch } = fakeFetch(() => 500);
+    const worker = makeWorker(ctx, { fetch, now: () => now, config: { WEBHOOK_MAX_ATTEMPTS: 1 } });
+    await worker.tick();
+    const [d] = await deliveriesOf(s.endpoint.id);
+    expect(d!.status).toBe('dead');
+    await ctx.app.inject({
+      method: 'POST',
+      url: apiPaths.deliveryRetry(s.business.id, d!.id),
+      headers: s.owner.headers,
+    });
+    now = new Date(Date.now() + 1000);
+    expect(await worker.tick()).toMatchObject({ dead: 1 });
+  });
+
+  it('times out slow endpoints and records network errors', async () => {
+    const s = await setupIntegration(ctx);
+    await makeBooking(ctx.db, s.business, s.hall.id);
+    const hanging = (async (_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as typeof fetch;
+    await makeWorker(ctx, { fetch: hanging, config: { WEBHOOK_TIMEOUT_MS: 50 } }).tick();
+    let [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'failed', attempts: 1, last_status_code: null });
+    expect(d!.last_error).toBe('timeout after 50 ms');
+
+    const broken = (async () => {
+      throw new TypeError('fetch failed');
+    }) as typeof fetch;
+    await makeWorker(ctx, { fetch: broken, now: () => new Date(Date.now() + 3_600_000) }).tick();
+    [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'failed', attempts: 2 });
+    expect(d!.last_error).toBe('network error: fetch failed');
+  });
+
+  it('treats redirects as failures (no redirect following)', async () => {
+    const s = await setupIntegration(ctx);
+    await makeBooking(ctx.db, s.business, s.hall.id);
+    const { fetch } = fakeFetch(() => 302);
+    await makeWorker(ctx, { fetch }).tick();
+    const [d] = await deliveriesOf(s.endpoint.id);
+    expect(d).toMatchObject({ status: 'failed', last_status_code: 302 });
+  });
+
+  it('preserves per-booking order: event N+1 waits while N is failing; other bookings are not blocked', async () => {
+    const s = await setupIntegration(ctx);
+    const x = await makeBooking(ctx.db, s.business, s.hall.id);
+    await editComment(ctx.db, s.business, x.id, 'v2');
+    let now = new Date('2031-08-01T00:00:00Z');
+    let failX = true;
+    const { fetch, requests } = fakeFetch((r) => (failX && r.payload.data.booking.id === x.id ? 500 : 200));
+    const worker = makeWorker(ctx, { fetch, now: () => now });
+
+    await worker.tick();
+    expect(requests.map((r) => r.payload.type)).toEqual(['booking.created']); // updated is held back
+    const y = await makeBooking(ctx.db, s.business, s.hall.id);
+    await worker.tick();
+    await worker.tick();
+    expect(requests.filter((r) => r.payload.data.booking.id === y.id)).toHaveLength(1);
+    expect(requests.filter((r) => r.payload.data.booking.id === x.id).map((r) => r.payload.type)).toEqual([
+      'booking.created',
+    ]);
+
+    failX = false;
+    now = new Date(now.getTime() + 60_000);
+    await runUntilIdle(worker);
+    expect(requests.filter((r) => r.payload.data.booking.id === x.id).map((r) => r.payload.type)).toEqual([
+      'booking.created',
+      'booking.created',
+      'booking.updated',
+    ]);
+  });
+
+  it('a dead earlier event does not block later events of the same booking', async () => {
+    const s = await setupIntegration(ctx);
+    const x = await makeBooking(ctx.db, s.business, s.hall.id);
+    const { fetch, requests } = fakeFetch((r) => (r.payload.type === 'booking.created' ? 500 : 200));
+    const worker = makeWorker(ctx, { fetch, config: { WEBHOOK_MAX_ATTEMPTS: 1 } });
+    await worker.tick();
+    await editComment(ctx.db, s.business, x.id, 'later');
+    await runUntilIdle(worker);
+    expect(requests.map((r) => r.payload.type)).toEqual(['booking.created', 'booking.updated']);
+    const ds = await deliveriesOf(s.endpoint.id);
+    expect(ds.map((d) => d.status)).toEqual(['dead', 'delivered']);
+  });
+
+  it('two concurrent workers deliver every event exactly once', async () => {
+    const s = await setupIntegration(ctx);
+    const N = 30;
+    const bookings = [];
+    for (let i = 0; i < N; i += 1) bookings.push(await makeBooking(ctx.db, s.business, s.hall.id));
+    for (const b of bookings.slice(0, 10)) await editComment(ctx.db, s.business, b.id, 'upd');
+
+    const { fetch, requests } = fakeFetch(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      return 200;
+    });
+    const w1 = makeWorker(ctx, { fetch, config: {} });
+    const w2 = makeWorker(ctx, { fetch, config: {} });
+    const loop = async (w: typeof w1) => {
+      for (let i = 0; i < 40; i += 1) await w.tick();
+    };
+    await Promise.all([loop(w1), loop(w2)]);
+
+    const ids = requests.map((r) => r.headers['x-webhook-id']);
+    expect(ids).toHaveLength(N + 10);
+    expect(new Set(ids).size).toBe(N + 10);
+    const ds = await deliveriesOf(s.endpoint.id);
+    expect(ds).toHaveLength(N + 10);
+    expect(ds.every((d) => d.status === 'delivered' && d.attempts === 1)).toBe(true);
+    // Per booking, created arrived before updated even with two workers racing.
+    for (const b of bookings.slice(0, 10)) {
+      expect(requests.filter((r) => r.payload.data.booking.id === b.id).map((r) => r.payload.type)).toEqual([
+        'booking.created',
+        'booking.updated',
+      ]);
+    }
+  });
+
+  it('start/stop runs ticks in the background', async () => {
+    const s = await setupIntegration(ctx);
+    await makeBooking(ctx.db, s.business, s.hall.id);
+    const { fetch, requests } = fakeFetch();
+    const worker = makeWorker(ctx, { fetch, config: { WORKER_POLL_INTERVAL_MS: 10 } });
+    worker.start();
+    for (let i = 0; i < 100 && requests.length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    await worker.stop();
+    expect(requests).toHaveLength(1);
+  });
+});
