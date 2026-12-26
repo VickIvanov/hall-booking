@@ -15,6 +15,8 @@
  * 6. Promo (already validated by the caller): percent → round_half_up((subtotal - duration discount) * p / 100),
  *    fixed amount → min(amount, remaining). total = subtotal - discount - promo (never negative).
  * Times in the output are UTC ISO strings ("...Z"). DST-safe: minutes are real elapsed minutes.
+ * A minute belongs to a rule by its local wall-clock time, so a window inside the repeated hour of a DST fall-back
+ * applies to both occurrences, and one inside a spring-forward gap never applies.
  *
  * Rule intervals are wall-clock times of one local day (time_from < time_to, time_to may be "24:00").
  * A night tariff 22:00–06:00 is therefore two rules: 22:00–24:00 and 00:00–06:00 (on the following weekdays).
@@ -130,51 +132,79 @@ function minuteOfDay(dt: DateTime): number {
   return dt.hour * 60 + dt.minute;
 }
 
+/** Local wall-clock minute of day (0..1439) of an instant. */
+function localMinuteOfDay(ms: number, zone: string): number {
+  return minuteOfDay(DateTime.fromMillis(ms, { zone }));
+}
+
+function offsetAt(ms: number, zone: string): number {
+  return DateTime.fromMillis(ms, { zone }).offset;
+}
+
 /**
- * Instant (ms) of a wall-clock minute (0..1440) of the local day `day` (a DateTime at local start of day).
- * A wall-clock time that does not exist (DST gap) maps to the transition instant, i.e. the first existing
- * local time after it — luxon would shift it forward by the gap size instead.
+ * Splits [from, to) at UTC-offset changes (DST transitions; at most one per local day in real zones), so that inside
+ * each piece the local wall clock advances linearly with real time.
  */
-function wallClockMs(day: DateTime, minutes: number): number {
-  if (minutes >= 1440) return nextDay(day).toMillis();
-  const dt = DateTime.fromObject(
-    { year: day.year, month: day.month, day: day.day, hour: Math.floor(minutes / 60), minute: minutes % 60 },
-    { zone: day.zone },
-  );
-  if (minuteOfDay(dt) === minutes && dt.day === day.day) return dt.toMillis();
-  let t = dt;
-  for (let i = 0; i < 24 * 60; i += 1) {
-    const prev = t.minus({ minutes: 1 });
-    if (prev.day !== day.day || minuteOfDay(prev) < minutes) break;
-    t = prev;
+function constantOffsetPieces(
+  zone: string,
+  from: number,
+  to: number,
+): { from: number; to: number; offset: number }[] {
+  const first = offsetAt(from, zone);
+  const last = offsetAt(to - MINUTE_MS, zone);
+  if (first === last) return [{ from, to, offset: first }];
+  // Binary search (minute precision) for the first minute with a different offset.
+  let lo = from;
+  let hi = to - MINUTE_MS;
+  while (hi - lo > MINUTE_MS) {
+    const mid = lo + Math.floor((hi - lo) / MINUTE_MS / 2) * MINUTE_MS;
+    if (offsetAt(mid, zone) === first) lo = mid;
+    else hi = mid;
   }
-  return t.toMillis();
+  return [{ from, to: hi, offset: first }, ...constantOffsetPieces(zone, hi, to)];
 }
 
-interface RuleWindow {
-  rule: PricingRule;
-  from: number;
-  to: number;
-}
-
-/** Rules active on the local day as instant windows (windows that vanish, e.g. inside a DST gap, are dropped). */
-function dayWindows(day: DateTime, rules: PricingRule[]): RuleWindow[] {
-  const windows: RuleWindow[] = [];
-  for (const rule of rules) {
-    if (!rule.weekdays.includes(day.weekday)) continue;
-    const from = wallClockMs(day, hmToMinutes(rule.time_from));
-    const to = wallClockMs(day, hmToMinutes(rule.time_to));
-    if (to > from) windows.push({ rule, from, to });
+/**
+ * Instants inside [from, to) of the local day `day` at which the wall clock reads one of the rule boundaries, plus
+ * the DST transitions. A wall-clock time that occurs twice (fall back) yields two cuts; one that does not exist
+ * (spring forward gap) yields none — the transition itself is a cut, and the winner after it is decided by the
+ * wall clock there. Between consecutive cuts the winning rule is therefore constant.
+ */
+function dayCuts(day: DateTime, rules: PricingRule[], from: number, to: number): number[] {
+  const zone = day.zoneName ?? 'UTC';
+  const midnightWall = Date.UTC(day.year, day.month - 1, day.day);
+  const boundaries = new Set<number>();
+  for (const r of rules) {
+    boundaries.add(hmToMinutes(r.time_from));
+    boundaries.add(hmToMinutes(r.time_to));
   }
-  return windows;
+  const cuts = new Set<number>([from, to]);
+  for (const piece of constantOffsetPieces(zone, from, to)) {
+    cuts.add(piece.from);
+    for (const b of boundaries) {
+      const at = midnightWall + b * MINUTE_MS - piece.offset * MINUTE_MS;
+      if (at > piece.from && at < piece.to) cuts.add(at);
+    }
+  }
+  return [...cuts].sort((a, b) => a - b);
 }
 
-function winnerAt(windows: RuleWindow[], at: number): PricingRule | null {
+/** Winning rule for a local wall-clock minute of day among rules active on that local weekday. */
+function winnerAtMinute(rules: PricingRule[], minute: number): PricingRule | null {
   let best: PricingRule | null = null;
-  for (const w of windows) {
-    if (at >= w.from && at < w.to && (best === null || compareRules(w.rule, best) < 0)) best = w.rule;
+  for (const r of rules) {
+    if (
+      minute >= hmToMinutes(r.time_from) &&
+      minute < hmToMinutes(r.time_to) &&
+      (best === null || compareRules(r, best) < 0)
+    )
+      best = r;
   }
   return best;
+}
+
+function rulesOnDay(day: DateTime, rules: PricingRule[]): PricingRule[] {
+  return rules.filter((r) => r.weekdays.includes(day.weekday));
 }
 
 function hallRules(rules: PricingRule[], hall: PricingHall): PricingRule[] {
@@ -216,20 +246,15 @@ function priceLines(
     day.toMillis() < endMs;
     day = nextDay(day)
   ) {
-    const windows = dayWindows(day, applicable);
+    const dayRules = rulesOnDay(day, applicable);
     const from = Math.max(day.toMillis(), startMs);
     const to = Math.min(nextDay(day).toMillis(), endMs);
-    const cuts = new Set<number>([from, to]);
-    for (const w of windows) {
-      if (w.from > from && w.from < to) cuts.add(w.from);
-      if (w.to > from && w.to < to) cuts.add(w.to);
-    }
-    const points = [...cuts].sort((a, b) => a - b);
+    const points = dayCuts(day, dayRules, from, to);
     let current: Segment | null = null;
     for (let i = 0; i < points.length - 1; i += 1) {
       const segFrom = points[i]!;
       const segTo = points[i + 1]!;
-      const rule = winnerAt(windows, segFrom);
+      const rule = winnerAtMinute(dayRules, localMinuteOfDay(segFrom, timezone));
       const rate = rule ? rule.price_per_hour : hall.base_price_per_hour;
       if (current && current.rule?.id === rule?.id && current.rate === rate) {
         current.to = segTo;
@@ -315,7 +340,10 @@ export function rateAt(
   assertZone(input.timezone);
   const at = toMs(input.at, 'at');
   const day = DateTime.fromMillis(at, { zone: input.timezone }).startOf('day');
-  const rule = winnerAt(dayWindows(day, hallRules(input.rules, input.hall)), at);
+  const rule = winnerAtMinute(
+    rulesOnDay(day, hallRules(input.rules, input.hall)),
+    localMinuteOfDay(at, input.timezone),
+  );
   return rule
     ? { price_per_hour: rule.price_per_hour, rule_id: rule.id }
     : { price_per_hour: input.hall.base_price_per_hour, rule_id: null };

@@ -25,7 +25,7 @@ import type { Booking } from '../../db/types';
 import { AppError, errors } from '../../lib/errors';
 import { registerRawJsonParser } from '../../lib/raw-body';
 import { withTx } from '../../lib/tx';
-import { cancelBooking, changeBookingStatus, setPaymentStatus } from '../bookings/service';
+import { cancelBooking, changeBookingStatus, lockBooking, setPaymentStatus } from '../bookings/service';
 
 type ParsedEvent = z.output<typeof InboundEventBody>;
 
@@ -35,11 +35,13 @@ const firstHeader = (v: string | string[] | undefined) => (Array.isArray(v) ? v[
 const PROCESSING = 102;
 
 async function findTarget(trx: Trx, businessId: string, ev: ParsedEvent): Promise<Booking> {
-  let q = trx.selectFrom('bookings').selectAll().where('business_id', '=', businessId);
+  let q = trx.selectFrom('bookings').where('business_id', '=', businessId);
   q = ev.booking_id ? q.where('id', '=', ev.booking_id) : q.where('external_ref', '=', ev.external_ref ?? '');
-  const row = await q.forUpdate().executeTakeFirst();
-  if (!row) throw errors.notFound('Бронирование не найдено');
-  return row;
+  const found = await q.select('id').executeTakeFirst();
+  if (!found) throw errors.notFound('Бронирование не найдено');
+  // Hall lock before the row lock — the order every booking write uses (see lockBooking), so a concurrent move
+  // of the same booking cannot deadlock with this event.
+  return lockBooking(trx, businessId, found.id, { hallLock: true });
 }
 
 /** Applies the event; returns the 200 body. Throws AppError (4xx) for business outcomes. */

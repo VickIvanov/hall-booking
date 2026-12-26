@@ -76,7 +76,8 @@ async function applyExternalPatch(
   },
 ): Promise<Booking> {
   const { business, bookingId, body: b, now } = input;
-  const before = await lockBooking(trx, business.id, bookingId);
+  // Same lock order as every booking write (halls, then the row): the steps below re-take them re-entrantly.
+  const before = await lockBooking(trx, business.id, bookingId, { hallLock: true, targetHallId: b.hall_id });
   assertVersion(before, input.version);
   let cur = before;
 

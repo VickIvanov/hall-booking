@@ -59,12 +59,13 @@ export function useBookingMutations(bid: string) {
   return {
     create: useMutation({
       mutationFn: (body: AdminCreateBookingBody) => api.post<BookingDto>(apiPaths.bookings(bid), body),
-      onSuccess: invalidate,
+      // Settled, not success: a 409 SLOT_TAKEN means the grid is stale and must show the taken time.
+      onSettled: invalidate,
       meta: { silent: true },
     }),
     createSeries: useMutation({
       mutationFn: (body: CreateSeriesBody) => api.post<CreateSeriesResponse>(apiPaths.series(bid), body),
-      onSuccess: invalidate,
+      onSettled: invalidate,
       meta: { silent: true },
     }),
     update: useMutation({

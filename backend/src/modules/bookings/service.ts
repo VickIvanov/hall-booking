@@ -122,19 +122,30 @@ export async function lockBooking(
   opts: { hallLock?: boolean; targetHallId?: string } = {},
 ): Promise<Booking> {
   if (opts.hallLock) {
-    const current = await trx
-      .selectFrom('bookings')
-      .select('hall_id')
-      .where('id', '=', bookingId)
-      .where('business_id', '=', businessId)
-      .executeTakeFirst();
-    if (!current) throw errors.notFound('Бронирование не найдено');
-    const halls = [current.hall_id, opts.targetHallId ?? current.hall_id];
-    await lockHalls(trx, halls);
-    const row = await lockBooking(trx, businessId, bookingId);
-    // Moved to another hall between the unlocked read and the lock: report it as a concurrent change.
-    if (!halls.includes(row.hall_id)) throw errors.versionConflict(row.version);
-    return row;
+    // A concurrent move can change the hall between the unlocked read and the locks. That is not a conflict for
+    // this caller (it may not even pass a version), so the locks are taken inside a savepoint and, if the booking
+    // has left the locked halls, released (ROLLBACK TO SAVEPOINT frees advisory and row locks taken after it) and
+    // taken again for the new hall — never acquiring a hall lock while holding the row lock.
+    for (let attempt = 0; ; attempt += 1) {
+      const current = await trx
+        .selectFrom('bookings')
+        .select('hall_id')
+        .where('id', '=', bookingId)
+        .where('business_id', '=', businessId)
+        .executeTakeFirst();
+      if (!current) throw errors.notFound('Бронирование не найдено');
+      const halls = [current.hall_id, opts.targetHallId ?? current.hall_id];
+      await sql`savepoint hb_lock_booking`.execute(trx);
+      await lockHalls(trx, halls);
+      const row = await lockBooking(trx, businessId, bookingId);
+      if (halls.includes(row.hall_id)) {
+        await sql`release savepoint hb_lock_booking`.execute(trx);
+        return row;
+      }
+      await sql`rollback to savepoint hb_lock_booking`.execute(trx);
+      await sql`release savepoint hb_lock_booking`.execute(trx);
+      if (attempt >= 5) throw errors.versionConflict(row.version);
+    }
   }
   const row = await trx
     .selectFrom('bookings')
