@@ -97,12 +97,20 @@ describe('admin create booking', () => {
       promo_code: 'SALE10',
     });
     expect(again.statusCode).toBe(422);
-    expect(again.json().error.code).toBe('PROMO_INVALID');
+    expect(again.json().error).toMatchObject({
+      code: 'PROMO_INVALID',
+      message: 'Лимит использований промокода исчерпан',
+      details: { reason: 'exhausted' },
+    });
     const unknown = await adminCreate(ctx, owner.headers, business.id, {
       ...bookingBody(hall.id, DAY, '20:00', '21:00'),
       promo_code: 'NOPE',
     });
-    expect(unknown.json().error.code).toBe('PROMO_INVALID');
+    expect(unknown.json().error).toMatchObject({
+      code: 'PROMO_INVALID',
+      message: 'Промокод не найден',
+      details: { reason: 'not_found' },
+    });
   });
 
   it('links the booking to a registered user with the same phone', async () => {

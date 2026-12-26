@@ -126,6 +126,7 @@ export function quoteFor(body: { hall_id: string; starts_at: string; ends_at: st
     },
     total: subtotal - promo,
     promo_error: body.promo_code && !promo ? 'Промокод не найден' : null,
+    promo_error_reason: body.promo_code && !promo ? 'not_found' : null,
   };
   return quote;
 }

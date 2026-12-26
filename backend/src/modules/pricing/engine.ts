@@ -5,11 +5,13 @@
 import {
   calculatePrice,
   pgTimeToHm,
+  PROMO_PROBLEM_MESSAGE,
   rateAt,
   type PriceBreakdown,
   type PricingDurationDiscount,
   type PricingPromo,
   type PricingRule,
+  type PromoProblem,
 } from '@hb/shared';
 import { sql } from 'kysely';
 import type { DbOrTrx, Trx } from '../../db/index';
@@ -50,6 +52,20 @@ export function toPricingPromo(p: PromoCode): PricingPromo {
   return { id: p.id, code: p.code, percent: p.percent, amount: p.amount };
 }
 
+/** Why `promo` cannot be used at `now`, or null when it can (checked in this order). */
+export function promoProblem(promo: PromoCode | undefined, now: Date): PromoProblem | null {
+  if (!promo) return 'not_found';
+  if (!promo.is_active) return 'inactive';
+  if (promo.valid_from && promo.valid_from > now) return 'not_yet_valid';
+  if (promo.valid_to && promo.valid_to <= now) return 'expired';
+  if (promo.max_uses !== null && promo.used_count >= promo.max_uses) return 'exhausted';
+  return null;
+}
+
+/** 422 PROMO_INVALID with a specific message and a stable details.reason. */
+export const promoInvalid = (reason: PromoProblem) =>
+  errors.unprocessable('PROMO_INVALID', PROMO_PROBLEM_MESSAGE[reason], { reason });
+
 /** A promo code usable right now (active, inside its validity window, uses left) or 422 PROMO_INVALID. */
 export async function findValidPromo(
   db: DbOrTrx,
@@ -63,14 +79,9 @@ export async function findValidPromo(
     .where('business_id', '=', businessId)
     .where(sql<string>`upper(code)`, '=', code.trim().toUpperCase())
     .executeTakeFirst();
-  const usable =
-    promo &&
-    promo.is_active &&
-    (!promo.valid_from || promo.valid_from <= now) &&
-    (!promo.valid_to || promo.valid_to > now) &&
-    (promo.max_uses === null || promo.used_count < promo.max_uses);
-  if (!usable) throw errors.unprocessable('PROMO_INVALID', 'Промокод недействителен');
-  return promo;
+  const problem = promoProblem(promo, now);
+  if (problem) throw promoInvalid(problem);
+  return promo!;
 }
 
 /** Atomically consumes one use of the promo (race-safe against max_uses) inside the booking transaction. */
@@ -82,8 +93,8 @@ export async function redeemPromo(trx: Trx, promo: PromoCode): Promise<void> {
     .where('business_id', '=', promo.business_id)
     .where((eb) => eb.or([eb('max_uses', 'is', null), eb('used_count', '<', eb.ref('max_uses'))]))
     .executeTakeFirst();
-  if (Number(res.numUpdatedRows) !== 1)
-    throw errors.unprocessable('PROMO_INVALID', 'Промокод недействителен');
+  // Lost the race for the last use (the code was usable when it was read).
+  if (Number(res.numUpdatedRows) !== 1) throw promoInvalid('exhausted');
 }
 
 export function priceFor(

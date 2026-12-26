@@ -24,7 +24,7 @@ export const ErrorCode = z.enum([
   'INVALID_DURATION', // 422 — below min duration or not a multiple of slot step
   'IN_PAST', // 422
   'HALL_INACTIVE', // 422
-  'PROMO_INVALID', // 422 — unknown / expired / exhausted promo code
+  'PROMO_INVALID', // 422 — promo code not applicable; details.reason: PromoProblem (not_found | inactive | not_yet_valid | expired | exhausted)
   'CANCEL_POLICY', // 422 — too late to cancel by client per cancel_policy_hours
   'BOOKING_LIMIT', // 422 — client already holds the maximum of live future bookings in this business
   'IDEMPOTENCY_KEY_REUSED', // 422 — same Idempotency-Key with a different request body

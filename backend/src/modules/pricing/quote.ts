@@ -3,7 +3,7 @@
  * creation (modules/pricing/engine.ts), so the quoted total equals the price stored when the booking is made.
  * Does not check availability / working hours (that happens when booking).
  */
-import { MAX_PRICED_MINUTES, type QuoteResponse } from '@hb/shared';
+import { MAX_PRICED_MINUTES, type PromoProblem, type QuoteResponse } from '@hb/shared';
 import type { DbOrTrx } from '../../db/index';
 import type { Business, PromoCode } from '../../db/types';
 import { AppError, errors } from '../../lib/errors';
@@ -52,12 +52,14 @@ export async function quote(
 
   let promo: PromoCode | null = null;
   let promoError: string | null = null;
+  let promoErrorReason: PromoProblem | null = null;
   if (input.promo_code) {
     try {
       promo = await findValidPromo(db, business.id, input.promo_code, opts.now);
     } catch (err) {
       if (!(err instanceof AppError) || err.code !== 'PROMO_INVALID') throw err;
       promoError = err.message;
+      promoErrorReason = (err.details as { reason?: PromoProblem } | undefined)?.reason ?? null;
     }
   }
 
@@ -71,5 +73,6 @@ export async function quote(
     breakdown,
     total: breakdown.total,
     promo_error: promoError,
+    promo_error_reason: promoErrorReason,
   };
 }

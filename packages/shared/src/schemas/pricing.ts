@@ -188,6 +188,20 @@ export const QuoteBody = z.object({
   promo_code: z.string().trim().max(32).optional(),
 });
 export type QuoteBody = z.input<typeof QuoteBody>;
+/**
+ * Why a promo code cannot be applied — stable machine codes (the HTTP error stays 422 PROMO_INVALID with
+ * details.reason; a quote carries the reason in promo_error_reason). Messages: PROMO_PROBLEM_MESSAGE.
+ */
+export const PromoProblem = z.enum(['not_found', 'inactive', 'not_yet_valid', 'expired', 'exhausted']);
+export type PromoProblem = z.infer<typeof PromoProblem>;
+export const PROMO_PROBLEM_MESSAGE: Record<PromoProblem, string> = {
+  not_found: 'Промокод не найден',
+  inactive: 'Промокод отключён',
+  not_yet_valid: 'Промокод ещё не действует',
+  expired: 'Срок действия промокода истёк',
+  exhausted: 'Лимит использований промокода исчерпан',
+};
+
 export const QuoteResponse = z.object({
   hall_id: Uuid,
   starts_at: IsoDateTime,
@@ -197,5 +211,7 @@ export const QuoteResponse = z.object({
   total: Money,
   /** Set when a promo code was given but is not applicable (price is then computed without it). */
   promo_error: z.string().nullable(),
+  /** Machine reason of promo_error (null when there is none). */
+  promo_error_reason: PromoProblem.nullable(),
 });
 export type QuoteResponse = z.infer<typeof QuoteResponse>;

@@ -531,6 +531,7 @@ describe('quote', () => {
     expect(q.breakdown.promo).toMatchObject({ code: 'HELLO', percent: null, amount: 50_000 });
     expect(q.total).toBe(350_000);
     expect(q.promo_error).toBeNull();
+    expect(q.promo_error_reason).toBeNull();
   });
 
   it('invalid promo (unknown / inactive / expired / not yet valid / exhausted) → promo_error, price without promo', async () => {
@@ -541,11 +542,19 @@ describe('quote', () => {
     await mk({ code: 'SOON', percent: 10, valid_from: fromNow(1) });
     const used = await mk({ code: 'USED', percent: 10, max_uses: 1 });
     await ctx.db.updateTable('promo_codes').set({ used_count: 1 }).where('id', '=', used.json().id).execute();
-    for (const code of ['NOPE', 'OFF', 'OLD', 'SOON', 'USED']) {
+    // Each problem has its own message and a stable machine reason.
+    const expected = {
+      NOPE: ['not_found', 'Промокод не найден'],
+      OFF: ['inactive', 'Промокод отключён'],
+      OLD: ['expired', 'Срок действия промокода истёк'],
+      SOON: ['not_yet_valid', 'Промокод ещё не действует'],
+      USED: ['exhausted', 'Лимит использований промокода исчерпан'],
+    } as const;
+    for (const [code, [reason, message]] of Object.entries(expected)) {
       const q = (
         await call(t, 'POST', apiPaths.adminQuote(t.business.id), body(t.hall.id, { promo_code: code }))
       ).json();
-      expect(q.promo_error, code).toEqual(expect.any(String));
+      expect([q.promo_error_reason, q.promo_error], code).toEqual([reason, message]);
       expect(q.breakdown.promo).toBeNull();
       expect(q.total).toBe(500_000);
     }
