@@ -224,9 +224,10 @@ export function injectFetch(app: {
       payload: init?.body === undefined || init.body === null ? undefined : String(init.body),
     });
     const noBody = res.statusCode === 204 || res.statusCode === 304;
-    return new Response(noBody ? null : res.body, {
-      status: res.statusCode,
-      headers: { 'content-type': String(res.headers['content-type'] ?? 'application/json') },
-    });
+    const headers = new Headers({ 'content-type': 'application/json' });
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (typeof v === 'string' || typeof v === 'number') headers.set(k, String(v));
+    }
+    return new Response(noBody ? null : res.body, { status: res.statusCode, headers });
   }) as typeof fetch;
 }

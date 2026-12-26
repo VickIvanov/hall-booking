@@ -51,6 +51,8 @@ export interface InboundLogEntry {
   request_no: number;
   status: number;
   response: unknown;
+  /** hall-booking answered with the stored result of this event id (Idempotent-Replayed: true) — a duplicate. */
+  replayed: boolean;
 }
 
 export interface MockStats {

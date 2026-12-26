@@ -238,7 +238,14 @@ describe('webhook worker', () => {
     now = new Date(Math.max(now.getTime(), Date.now()) + 1000);
     expect(await worker.tick()).toMatchObject({ delivered: 1 });
     [d] = await deliveriesOf(s.endpoint.id);
-    expect(d).toMatchObject({ status: 'delivered', attempts: 1, replay: true }); // fresh retry budget
+    // fresh retry budget; the attempts before the retry are still counted
+    expect(d).toMatchObject({
+      status: 'delivered',
+      attempts: 1,
+      total_attempts: 4,
+      manual_retries: 1,
+      replay: true,
+    });
     expect(requests.at(-1)!.headers['x-webhook-replay']).toBe('1');
     expect(requests.slice(0, 3).every((r) => r.headers['x-webhook-replay'] === undefined)).toBe(true);
 
@@ -267,11 +274,19 @@ describe('webhook worker', () => {
       url: apiPaths.deliveryRetry(s.business.id, d!.id),
       headers: s.owner.headers,
     });
-    expect(retry.json()).toMatchObject({ status: 'pending', attempts: 0, last_error: null });
+    // A new budget, but the history stays: every attempt so far, the retry itself and the last failure.
+    expect(retry.json()).toMatchObject({
+      status: 'pending',
+      attempts: 0,
+      total_attempts: 2,
+      manual_retries: 1,
+      last_status_code: 500,
+      last_error: 'HTTP 500',
+    });
     now = new Date(Date.now() + 1000);
     expect(await worker.tick()).toMatchObject({ failed: 1, dead: 0 });
     [d] = await deliveriesOf(s.endpoint.id);
-    expect(d).toMatchObject({ status: 'failed', attempts: 1 });
+    expect(d).toMatchObject({ status: 'failed', attempts: 1, total_attempts: 3, manual_retries: 1 });
     expect(d!.next_attempt_at.getTime()).toBeGreaterThan(now.getTime());
   });
 

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Badge, Code, Modal, ScrollArea, Stack, Table, Text, Tooltip } from '@mantine/core';
+import { Badge, Code, Group, Modal, ScrollArea, Stack, Table, Text, Tooltip } from '@mantine/core';
 import type { InboundEventDto } from '@hb/shared';
 import { formatDateTime } from '../../lib/format';
 import { useEndpoints, useInboundEvents } from '../api/integrations';
@@ -11,6 +11,22 @@ function resultBadge(status: number) {
   if (status === 404) return { color: 'orange', label: '404 не найдено' };
   if (status === 409) return { color: 'orange', label: '409 конфликт' };
   return { color: 'red', label: String(status) };
+}
+
+/** «дубль ×2»: the event id came again and was answered with the stored result, without a second effect. */
+function DuplicateBadge({ e, tz }: { e: InboundEventDto; tz: string }) {
+  const last = e.last_duplicate_at ? `, последний — ${formatDateTime(e.last_duplicate_at, tz)}` : '';
+  return (
+    <Tooltip
+      label={`Повторов с тем же event_id: ${e.duplicate_count}${last}. Ответ взят из сохранённого результата, второго эффекта не было.`}
+      multiline
+      maw={320}
+    >
+      <Badge variant="outline" color="grape" size="sm" data-testid="inbound-duplicate">
+        дубль ×{e.duplicate_count}
+      </Badge>
+    </Tooltip>
+  );
 }
 
 /** Log of signed inbound events (deduplicated by event_id; duplicates replay the stored result). */
@@ -63,11 +79,14 @@ export function InboundTab({ bid, tz }: { bid: string; tz: string }) {
                       <Table.Td>{endpointName(e.endpoint_id)}</Table.Td>
                       <Table.Td>
                         <Stack gap={2} align="flex-start">
-                          <Tooltip label={reason} disabled={!reason} multiline maw={320}>
-                            <Badge variant="light" color={r.color} size="sm">
-                              {r.label}
-                            </Badge>
-                          </Tooltip>
+                          <Group gap={4} wrap="nowrap">
+                            <Tooltip label={reason} disabled={!reason} multiline maw={320}>
+                              <Badge variant="light" color={r.color} size="sm">
+                                {r.label}
+                              </Badge>
+                            </Tooltip>
+                            {e.duplicate_count > 0 && <DuplicateBadge e={e} tz={tz} />}
+                          </Group>
                           {reason && (
                             <Text size="xs" c="dimmed" maw={260} data-testid="inbound-reason">
                               {reason}
@@ -95,6 +114,12 @@ export function InboundTab({ bid, tz }: { bid: string; tz: string }) {
             <Text size="sm">
               Тип: <b>{inboundTypeLabel(detail.type)}</b> <Code>{detail.type}</Code>
             </Text>
+            {detail.duplicate_count > 0 && (
+              <Text size="sm" c="grape">
+                Дубликат: событие с этим event_id пришло ещё {detail.duplicate_count} раз(а) — каждому повтору
+                возвращён сохранённый ответ, без повторного действия.
+              </Text>
+            )}
             {inboundResultReason(detail.result_status, detail.result_body) && (
               <Text size="sm" c="orange">
                 {inboundResultReason(detail.result_status, detail.result_body)}

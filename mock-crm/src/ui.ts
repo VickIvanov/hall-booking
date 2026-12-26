@@ -33,6 +33,12 @@ export function renderUi(opts: { basePath?: string } = {}): string {
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
   .stats span { margin-right:14px; }
   code { font-size:12px; }
+  #loading { display:flex; gap:10px; align-items:center; padding:10px 14px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+  #loading.error { color:var(--bad); }
+  .spinner { width:16px; height:16px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; flex:none; }
+  #loading.error .spinner { display:none; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  body.loaded #loading { display:none; }
   #toast { position:fixed; bottom:16px; right:16px; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px; display:none; max-width:420px; white-space:pre-wrap; }
 </style>
 </head>
@@ -41,7 +47,8 @@ export function renderUi(opts: { basePath?: string } = {}): string {
   <h1>Mock CRM</h1>
   <span class="muted">имитация amoCRM: принимает вебхуки hall-booking и отправляет входящие события обратно</span>
 </header>
-<main>
+<main aria-busy="true">
+  <div id="loading" role="status"><span class="spinner" aria-hidden="true"></span><span id="loadingText">Загружаем состояние мок CRM…</span></div>
   <section>
     <h2>Настройки</h2>
     <div class="row">
@@ -57,25 +64,25 @@ export function renderUi(opts: { basePath?: string } = {}): string {
       <button onclick="setDelay()">Применить</button>
       <button class="danger" onclick="resetAll()">Очистить</button>
     </div>
-    <div id="config" class="muted"></div>
+    <div id="config" class="muted">Загрузка…</div>
     <div class="muted" style="margin:8px 0 4px">Подключения (вебхук принимается, если его подпись проверяется секретом любого из них; кнопки у брони отправляют событие через подключение, от которого она пришла):</div>
-    <table><thead><tr><th>ID подключения</th><th>Секрет</th><th></th></tr></thead><tbody id="links"></tbody></table>
+    <table><thead><tr><th>ID подключения</th><th>Секрет</th><th></th></tr></thead><tbody id="links"><tr><td colspan="3" class="muted">Загрузка…</td></tr></tbody></table>
     <div id="stats" class="stats"></div>
   </section>
   <section>
     <h2>Бронирования (как их видит CRM)</h2>
     <table><thead><tr><th>Бронь</th><th>Время (UTC)</th><th>Клиент</th><th>Статус</th><th>Оплата</th><th>v</th><th>Действия → hall-booking</th></tr></thead>
-    <tbody id="bookings"></tbody></table>
+    <tbody id="bookings"><tr><td colspan="7" class="muted">Загрузка…</td></tr></tbody></table>
   </section>
   <section>
     <h2>Полученные события</h2>
     <table><thead><tr><th>Получено</th><th>Тип</th><th>Источник</th><th>Бронь</th><th>Доставок</th><th>Event id</th></tr></thead>
-    <tbody id="events"></tbody></table>
+    <tbody id="events"><tr><td colspan="6" class="muted">Загрузка…</td></tr></tbody></table>
   </section>
   <section>
     <h2>Отправленные входящие события</h2>
     <table><thead><tr><th>Время</th><th>Тип</th><th>Event id</th><th>№</th><th>HTTP</th><th>Ответ</th></tr></thead>
-    <tbody id="inbound"></tbody></table>
+    <tbody id="inbound"><tr><td colspan="6" class="muted">Загрузка…</td></tr></tbody></table>
   </section>
 </main>
 <div id="toast"></div>
@@ -121,7 +128,7 @@ async function send(bookingId, type, extra) {
   try {
     const r = await api('/api/send-inbound', { type, booking_id: bookingId, ...extra });
     const last = r.responses[r.responses.length - 1];
-    toast(r.responses.map((x, i) => '#' + (i + 1) + ' → HTTP ' + x.status + ' ' + JSON.stringify(x.body)).join('\\n'), last.status < 300 ? 'ok' : 'bad');
+    toast(r.responses.map((x, i) => '#' + (i + 1) + ' → HTTP ' + x.status + (x.replayed ? ' (дубль)' : '') + ' ' + JSON.stringify(x.body)).join('\\n'), last.status < 300 ? 'ok' : 'bad');
     refresh();
   } catch (err) { toast(err.message, 'bad'); }
 }
@@ -141,7 +148,16 @@ function actions(b) {
 function statusCls(s) { return s === 'confirmed' || s === 'paid' ? 'ok' : s === 'cancelled' ? 'bad' : 'warn'; }
 async function refresh() {
   let s;
-  try { s = await api('/api/state'); } catch { return; }
+  try { s = await api('/api/state'); } catch (err) {
+    // Until the first state arrives the page says what is going on instead of showing empty tables.
+    if (!document.body.classList.contains('loaded')) {
+      document.getElementById('loading').classList.add('error');
+      document.getElementById('loadingText').textContent = 'Не удалось загрузить состояние (' + err.message + ') — повторяем…';
+    }
+    return;
+  }
+  document.body.classList.add('loaded');
+  document.querySelector('main').removeAttribute('aria-busy');
   const c = s.config;
   if (!configLoaded) {
     document.getElementById('endpoint').value = c.endpoint_id || '';
@@ -174,7 +190,7 @@ async function refresh() {
     '<tr><td colspan="6" class="muted">Нет событий</td></tr>';
   document.getElementById('inbound').innerHTML = s.inbound.map((i) =>
     '<tr><td>' + esc(fmt(i.at)) + '</td><td>' + esc(i.type) + '</td><td><code>' + esc(i.event_id) + '</code></td><td>' + esc(i.request_no) + '</td>' +
-    '<td class="' + (i.status >= 200 && i.status < 300 ? 'ok' : 'bad') + '">' + esc(i.status) + '</td><td><code>' + esc(JSON.stringify(i.response)) + '</code></td></tr>').join('') ||
+    '<td class="' + (i.status >= 200 && i.status < 300 ? 'ok' : 'bad') + '">' + esc(i.status) + (i.replayed ? ' <span class="warn" title="hall-booking вернул сохранённый ответ: событие с этим event_id уже обработано">дубль</span>' : '') + '</td><td><code>' + esc(JSON.stringify(i.response)) + '</code></td></tr>').join('') ||
     '<tr><td colspan="6" class="muted">Нет</td></tr>';
 }
 refresh();

@@ -287,7 +287,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
         };
         const rawBody = JSON.stringify(event);
         const url = `${target}${apiPaths.inbound(endpoint_id)}`;
-        const responses: { status: number; body: unknown }[] = [];
+        const responses: { status: number; body: unknown; replayed: boolean }[] = [];
         for (let i = 1; i <= body.repeat; i += 1) {
           const headers = signRequest({
             secret,
@@ -298,9 +298,11 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
           });
           let status = 0;
           let resBody: unknown;
+          let replayed = false;
           try {
             const res = await doFetch(url, { method: 'POST', headers: { ...headers }, body: rawBody });
             status = res.status;
+            replayed = res.headers.get('idempotent-replayed') === 'true';
             const text = await res.text();
             try {
               resBody = JSON.parse(text);
@@ -310,7 +312,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
           } catch (err) {
             resBody = { error: err instanceof Error ? err.message : String(err) };
           }
-          responses.push({ status, body: resBody });
+          responses.push({ status, body: resBody, replayed });
           state.logInbound({
             at: now().toISOString(),
             endpoint_id,
@@ -320,6 +322,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
             request_no: i,
             status,
             response: resBody,
+            replayed,
           });
         }
         return { event_id: eventId, endpoint_id, url, responses };

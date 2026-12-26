@@ -134,6 +134,7 @@ describe('PricingPage', () => {
           breakdown: breakdown(420_000),
           total: 420_000,
           promo_error: b.promo_code ? 'Промокод не найден' : null,
+          promo_error_reason: b.promo_code ? 'not_found' : null,
         });
       },
     });
@@ -145,8 +146,15 @@ describe('PricingPage', () => {
       ends_at: string;
     };
     expect(new Date(body.ends_at).getTime() - new Date(body.starts_at).getTime()).toBe(120 * 60_000);
+    expect(screen.getByTestId('quote-result')).not.toHaveAttribute('data-stale');
+    expect(screen.queryByTestId('quote-loading')).not.toBeInTheDocument();
     await user.type(screen.getByLabelText('Промокод'), 'nope');
+    // Until the quote for the new inputs arrives, the old breakdown is dimmed and a loader is shown.
+    expect(screen.getByTestId('quote-loading')).toBeInTheDocument();
+    expect(screen.getByTestId('quote-result')).toHaveAttribute('data-stale', 'true');
     expect(await screen.findByText('Промокод не найден')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('quote-loading')).not.toBeInTheDocument());
+    expect(screen.getByTestId('quote-result')).not.toHaveAttribute('data-stale');
   });
 
   it('promo codes: percent XOR amount and dates in business timezone', async () => {
@@ -247,13 +255,16 @@ describe('IntegrationsPage', () => {
     });
     const user = userEvent.setup();
     renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations`);
-    expect(
-      await screen.findByText(/скопируйте секрет и ID подключения в настройки мок CRM/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/зарегистрируйте секрет и ID подключения в мок CRM/)).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: 'Подключить систему' }));
     const dialog = await screen.findByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: 'Мок CRM (docker)' }));
-    expect(within(dialog).getByText(/вставить в настройки мок CRM/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/их нужно зарегистрировать в мок CRM/)).toBeInTheDocument();
+    // locally the mock-CRM link points at :4000 and a new endpoint has no pre-filled URL
+    expect(within(dialog).getByRole('link', { name: 'localhost:4000' })).toHaveAttribute(
+      'href',
+      'http://localhost:4000',
+    );
     await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
     const setup = await screen.findByTestId('mock-crm-setup');
     expect(within(setup).getByDisplayValue('whsec_new_endpoint_secret')).toBeInTheDocument();
@@ -262,7 +273,11 @@ describe('IntegrationsPage', () => {
       'href',
       'http://localhost:4000',
     );
-    expect(within(setup).getByText(/начнёт получать 401/)).toBeInTheDocument();
+    expect(within(setup).getByText(/хранит подключения в памяти/)).toBeInTheDocument();
+    // the one-click registration needs the mock on this origin (a deployment); locally only the manual steps
+    expect(
+      within(setup).queryByRole('button', { name: 'Зарегистрировать в мок CRM' }),
+    ).not.toBeInTheDocument();
   });
 
   it('a non-mock endpoint does not show the mock CRM setup', async () => {
@@ -304,6 +319,8 @@ describe('IntegrationsPage', () => {
       booking_id: null,
       payload: {},
       received_at: '2029-01-01T00:00:00Z',
+      duplicate_count: 0,
+      last_duplicate_at: null,
     };
     mockApi({
       [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
@@ -336,6 +353,8 @@ describe('IntegrationsPage', () => {
               type: 'booking.cancelled',
               result_status: 200,
               result_body: { ok: true },
+              duplicate_count: 2,
+              last_duplicate_at: '2029-01-01T00:01:00Z',
             },
           ],
         }),
@@ -348,6 +367,9 @@ describe('IntegrationsPage', () => {
     expect(within(table).getByText('Нельзя подтвердить отменённое бронирование')).toBeInTheDocument();
     expect(within(table).getByText('Бронирование не найдено')).toBeInTheDocument();
     expect(within(table).getAllByTestId('inbound-reason')).toHaveLength(2);
+    // a repeated event id is marked as a duplicate (only that row)
+    expect(within(table).getAllByTestId('inbound-duplicate')).toHaveLength(1);
+    expect(within(table).getByTestId('inbound-duplicate')).toHaveTextContent('дубль ×2');
   });
 
   it('deliveries log shows failures and retries dead deliveries', async () => {
@@ -360,6 +382,8 @@ describe('IntegrationsPage', () => {
       booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
       status: 'dead',
       attempts: 8,
+      total_attempts: 8,
+      manual_retries: 0,
       next_attempt_at: null,
       last_attempt_at: '2029-01-01T00:00:00Z',
       last_status_code: 500,
@@ -383,7 +407,7 @@ describe('IntegrationsPage', () => {
     );
   });
 
-  it('deliveries log: 401 shown once with a secret hint; after «Повторить» the 0 attempts are explained', async () => {
+  it('deliveries log: 401 shown once with a secret hint; after «Повторить» the earlier attempts stay counted', async () => {
     const failed = {
       id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
       endpoint_id: EP,
@@ -393,6 +417,8 @@ describe('IntegrationsPage', () => {
       booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
       status: 'failed',
       attempts: 1,
+      total_attempts: 1,
+      manual_retries: 0,
       next_attempt_at: '2029-01-01T00:01:00Z',
       last_attempt_at: '2029-01-01T00:00:00Z',
       last_status_code: 401,
@@ -400,7 +426,7 @@ describe('IntegrationsPage', () => {
       delivered_at: null,
       created_at: '2029-01-01T00:00:00Z',
     };
-    const requeued = { ...failed, status: 'pending', attempts: 0, last_error: null };
+    const requeued = { ...failed, status: 'pending', attempts: 0, manual_retries: 1 };
     let current: object = failed;
     mockApi({
       [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
@@ -420,7 +446,7 @@ describe('IntegrationsPage', () => {
 
     await user.click(screen.getByRole('button', { name: 'Повторить' }));
     await waitFor(() =>
-      expect(screen.getByTestId('delivery-attempts')).toHaveTextContent('0 после ручного повтора'),
+      expect(screen.getByTestId('delivery-attempts')).toHaveTextContent('1 попытка, затем ручной повтор'),
     );
     expect(screen.getByTestId('delivery-response')).toHaveTextContent('до повтора: HTTP 401');
   });
@@ -435,6 +461,8 @@ describe('IntegrationsPage', () => {
       booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
       status: 'dead',
       attempts: 8,
+      total_attempts: 8,
+      manual_retries: 0,
       next_attempt_at: null,
       last_attempt_at: '2029-01-01T00:00:00Z',
       last_status_code: 500,
@@ -550,6 +578,30 @@ describe('SettingsPage', () => {
     });
     // the last location with halls cannot be deleted
     expect(screen.getByRole('button', { name: 'Удалить локацию' })).toBeDisabled();
+  });
+
+  it('«Новая локация»: no error on open; «Укажите название» after an empty submit, gone once typed', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.locations(BID)}`]: () =>
+        ok({ items: [{ id: LOC, name: 'Основная', address: null, halls_count: 2 }] }),
+      [`POST ${apiPaths.locations(BID)}`]: (req) => ({
+        status: 201,
+        body: { id: 'aaaaaaaa-0000-4000-8000-00000000000b', halls_count: 0, ...(req.body as object) },
+      }),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/settings', <SettingsPage />, `/admin/${BID}/settings`);
+    await user.click(await screen.findByRole('button', { name: 'Добавить' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByText('Укажите название')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    expect(await within(dialog).findByText('Укажите название')).toBeInTheDocument();
+    expect(api.callsTo('POST', apiPaths.locations(BID))).toHaveLength(0);
+    await user.type(within(dialog).getByLabelText(/Название/), 'Вторая');
+    expect(within(dialog).queryByText('Укажите название')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('POST', apiPaths.locations(BID))).toHaveLength(1));
   });
 });
 

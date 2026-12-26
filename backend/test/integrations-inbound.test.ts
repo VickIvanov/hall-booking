@@ -214,7 +214,22 @@ describe('inbound webhooks: effects and dedupe', () => {
       .where('event_id', '=', body.event_id)
       .execute();
     expect(stored).toHaveLength(1);
-    expect(stored[0]).toMatchObject({ result_status: 200, booking_id: b.id, type: 'booking.status_changed' });
+    expect(stored[0]).toMatchObject({
+      result_status: 200,
+      booking_id: b.id,
+      type: 'booking.status_changed',
+      duplicate_count: 1, // the repeat is recorded on the stored event (no second row, no second effect)
+    });
+    expect(stored[0]!.last_duplicate_at).toBeInstanceOf(Date);
+
+    // The admin log marks it as a duplicate.
+    const log = await ctx.app.inject({
+      method: 'GET',
+      url: apiPaths.inboundEvents(s.business.id),
+      headers: s.owner.headers,
+    });
+    const item = log.json().items.find((i: { event_id: string }) => i.event_id === body.event_id);
+    expect(item).toMatchObject({ duplicate_count: 1, last_duplicate_at: expect.any(String) });
   });
 
   it('concurrent duplicates are applied once', async () => {
@@ -232,6 +247,12 @@ describe('inbound webhooks: effects and dedupe', () => {
     expect(results.map((r) => r.statusCode)).toEqual([200, 200, 200, 200, 200]);
     expect(new Set(results.map((r) => r.body)).size).toBe(1);
     expect((await eventsFor(b.id)).filter((e) => e.type === 'booking.cancelled')).toHaveLength(1);
+    const stored = await ctx.db
+      .selectFrom('inbound_events')
+      .select('duplicate_count')
+      .where('event_id', '=', body.event_id)
+      .executeTakeFirstOrThrow();
+    expect(stored.duplicate_count).toBe(4);
     expect((await bookingRow(b.id)).version).toBe(2);
   });
 
@@ -413,6 +434,8 @@ describe('inbound webhooks: effects and dedupe', () => {
       result_status: 200,
       result_body: { result: 'applied' },
       payload: { event_id: id, type: 'booking.cancelled' },
+      duplicate_count: 0,
+      last_duplicate_at: null,
     });
     const other = await setupIntegration(ctx);
     const foreign = await ctx.app.inject({

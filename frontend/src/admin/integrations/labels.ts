@@ -31,9 +31,12 @@ export const DELIVERY_STATUS: Record<DeliveryStatus, { label: string; color: str
 };
 
 export interface DeliveryResponseView {
-  /** True when the row was manually re-queued: the attempt counter restarted, the response is from before it. */
+  /** Re-queued manually and not attempted since: the response on record is from before the retry. */
   afterManualRetry: boolean;
-  /** «Попыток» cell: «0 после ручного повтора» instead of a bare 0 that looks like the history was erased. */
+  /**
+   * «Попыток» cell. Without manual retries — the count; after them the history stays readable:
+   * «3 попытки, затем ручной повтор», «3 попытки, затем ручной повтор + 1».
+   */
   attemptsLabel: string;
   /** «HTTP 401» once (null when there was no HTTP response), prefixed with «до повтора:» after a manual retry. */
   statusText: string | null;
@@ -41,6 +44,16 @@ export interface DeliveryResponseView {
   error: string | null;
   /** What a typical failure means and where to fix it (401/403 → the signature/secret). */
   hint: string | null;
+}
+
+const attemptsWord = (n: number) => plural(n, ['попытка', 'попытки', 'попыток']);
+
+function plural(n: number, forms: readonly [string, string, string]): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return forms[0];
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return forms[1];
+  return forms[2];
 }
 
 const RESPONSE_HINTS: Record<number, string> = {
@@ -52,20 +65,36 @@ const RESPONSE_HINTS: Record<number, string> = {
   429: 'Внешняя система ограничивает частоту запросов — доставка будет повторена позже',
 };
 
-/** How the deliveries log shows the last response of a delivery. */
+/** How the deliveries log shows the attempts and the last response of a delivery. */
 export function deliveryResponseView(
-  d: Pick<WebhookDeliveryDto, 'status' | 'attempts' | 'last_attempt_at' | 'last_status_code' | 'last_error'>,
+  d: Pick<
+    WebhookDeliveryDto,
+    | 'status'
+    | 'attempts'
+    | 'total_attempts'
+    | 'manual_retries'
+    | 'last_attempt_at'
+    | 'last_status_code'
+    | 'last_error'
+  >,
 ): DeliveryResponseView {
-  const afterManualRetry = d.status === 'pending' && d.attempts === 0 && d.last_attempt_at !== null;
+  const afterManualRetry = d.status === 'pending' && d.attempts === 0 && d.manual_retries > 0;
   const code = d.last_status_code;
   const codeText = code !== null ? `HTTP ${code}` : null;
-  const error = d.last_error && d.last_error.trim() !== codeText ? d.last_error : null;
+  const rawError = d.last_error && d.last_error.trim() !== codeText ? d.last_error : null;
   const failed = code !== null && (code < 200 || code >= 300);
+  const before = d.total_attempts - d.attempts; // attempts made before the latest manual retry
+  const attemptsLabel =
+    d.manual_retries === 0
+      ? String(d.total_attempts)
+      : `${before} ${attemptsWord(before)}, затем ручной повтор${d.manual_retries > 1 ? ` (×${d.manual_retries})` : ''}${
+          d.attempts > 0 ? ` + ${d.attempts}` : ''
+        }`;
   return {
     afterManualRetry,
-    attemptsLabel: afterManualRetry ? '0 после ручного повтора' : String(d.attempts),
+    attemptsLabel,
     statusText: codeText && afterManualRetry ? `до повтора: ${codeText}` : codeText,
-    error,
+    error: rawError && afterManualRetry && !codeText ? `до повтора: ${rawError}` : rawError,
     hint:
       failed && d.status !== 'delivered'
         ? (RESPONSE_HINTS[code] ??
@@ -81,8 +110,14 @@ export interface EndpointForm {
   is_active: boolean;
 }
 
-export function emptyEndpointForm(): EndpointForm {
-  return { name: 'amoCRM', url: '', event_types: [...WEBHOOK_EVENT_TYPES], is_active: true };
+/** New endpoint form; on a deployment the URL is pre-filled with that deployment's mock CRM. */
+export function emptyEndpointForm(env: MockCrmEnv = mockCrmEnv()): EndpointForm {
+  return {
+    name: 'amoCRM',
+    url: env.local ? '' : (env.presets[0]?.url ?? ''),
+    event_types: [...WEBHOOK_EVENT_TYPES],
+    is_active: true,
+  };
 }
 
 export function validateEndpoint(v: EndpointForm): Partial<Record<keyof EndpointForm, string>> {
@@ -96,22 +131,72 @@ export function validateEndpoint(v: EndpointForm): Partial<Record<keyof Endpoint
 /** Short id for tables: first 8 chars of a uuid. */
 export const shortId = (id: string) => id.slice(0, 8);
 
-/** Public UI of the bundled mock CRM (docker compose maps it to localhost:4000). */
-export const MOCK_CRM_UI_URL = 'http://localhost:4000';
+export interface MockCrmPreset {
+  label: string;
+  url: string;
+}
 
-/** Quick-fill webhook URLs of the bundled mock CRM. */
-export const MOCK_CRM_URLS = [
-  { label: 'Мок CRM (docker)', url: 'http://mock-crm:4000/webhooks/hall-booking' },
-  { label: 'Мок CRM (локально)', url: 'http://localhost:4000/webhooks/hall-booking' },
-] as const;
+/** Where the bundled mock CRM lives for the app opened at `location`. */
+export interface MockCrmEnv {
+  /** The app runs on this machine (docker compose / dev server): the mock CRM is a separate service on :4000. */
+  local: boolean;
+  /** Mock CRM page: http://localhost:4000 locally, <origin>/crm/ on a deployment (one origin routes /crm/ to it). */
+  uiUrl: string;
+  /** Link text for uiUrl, without the scheme. */
+  uiLabel: string;
+  /** Quick-fill webhook URLs; the first one is the default of a new endpoint on a deployment. */
+  presets: MockCrmPreset[];
+  /** Origin of a mock CRM served by this same deployment (its /crm/api is reachable from the page), else null. */
+  sameOrigin: string | null;
+}
+
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+/** Webhook receiver path of the mock CRM (mock-crm/src/app.ts WEBHOOK_PATH). */
+const MOCK_CRM_WEBHOOK_PATH = '/webhooks/hall-booking';
+/** Path prefix under which a single-origin deployment serves the mock CRM (docker/render/nginx.conf). */
+const DEPLOYED_MOCK_PREFIX = '/crm';
+const LOCAL_MOCK_UI = 'http://localhost:4000';
+
+type LocationLike = Pick<Location, 'origin' | 'hostname'>;
+
+const currentLocation = (): LocationLike =>
+  typeof window === 'undefined' ? { origin: 'http://localhost', hostname: 'localhost' } : window.location;
+
+export function mockCrmEnv(location: LocationLike = currentLocation()): MockCrmEnv {
+  if (LOCAL_HOSTNAMES.has(location.hostname)) {
+    return {
+      local: true,
+      uiUrl: LOCAL_MOCK_UI,
+      uiLabel: 'localhost:4000',
+      presets: [
+        { label: 'Мок CRM (docker)', url: `http://mock-crm:4000${MOCK_CRM_WEBHOOK_PATH}` },
+        { label: 'Мок CRM (локально)', url: `${LOCAL_MOCK_UI}${MOCK_CRM_WEBHOOK_PATH}` },
+      ],
+      sameOrigin: null,
+    };
+  }
+  const base = `${location.origin}${DEPLOYED_MOCK_PREFIX}`;
+  return {
+    local: false,
+    uiUrl: `${base}/`,
+    uiLabel: `${base.replace(/^https?:\/\//, '')}/`,
+    presets: [{ label: 'Мок CRM этого демо', url: `${base}${MOCK_CRM_WEBHOOK_PATH}` }],
+    sameOrigin: location.origin,
+  };
+}
 
 const MOCK_CRM_HOSTS = new Set(['mock-crm:4000', 'localhost:4000', '127.0.0.1:4000']);
 
-/** True when a webhook URL points at the bundled mock CRM (it verifies signatures with a single configured secret). */
-export function isMockCrmUrl(url: string): boolean {
+/**
+ * True when a webhook URL points at the bundled mock CRM: the docker / local service, or `<origin>/crm/webhooks/…`
+ * of the deployment the app is opened at.
+ */
+export function isMockCrmUrl(url: string, location: LocationLike = currentLocation()): boolean {
   try {
     const u = new URL(url.trim());
-    return MOCK_CRM_HOSTS.has(u.host) && u.pathname.startsWith('/webhooks/');
+    if (MOCK_CRM_HOSTS.has(u.host)) return u.pathname.startsWith('/webhooks/');
+    return u.origin === location.origin && u.pathname.startsWith(`${DEPLOYED_MOCK_PREFIX}/webhooks/`);
   } catch {
     return false;
   }

@@ -19,6 +19,7 @@ import {
 } from '@mantine/core';
 import {
   IconAlertTriangle,
+  IconCheck,
   IconEye,
   IconEyeOff,
   IconPencil,
@@ -43,8 +44,7 @@ import {
   emptyEndpointForm,
   EVENT_LABEL,
   isMockCrmUrl,
-  MOCK_CRM_UI_URL,
-  MOCK_CRM_URLS,
+  mockCrmEnv,
   validateEndpoint,
   type EndpointForm,
 } from './labels';
@@ -53,7 +53,8 @@ export function EndpointsTab({ bid }: { bid: string }) {
   const endpoints = useEndpoints(bid);
   const m = useEndpointMutations(bid);
   const [editing, setEditing] = useState<{ id: string | null; values: EndpointForm } | null>(null);
-  // Endpoint whose secret / id must be copied into the mock CRM (it checks signatures with one configured secret).
+  const env = mockCrmEnv();
+  // Endpoint whose secret / id must be registered in the mock CRM (it only accepts signatures of known secrets).
   const [mockSetup, setMockSetup] = useState<{ id: string; secret: string | null } | null>(null);
 
   return (
@@ -66,7 +67,7 @@ export function EndpointsTab({ bid }: { bid: string }) {
         </Text>
         <Button
           leftSection={<IconPlus size={16} />}
-          onClick={() => setEditing({ id: null, values: emptyEndpointForm() })}
+          onClick={() => setEditing({ id: null, values: emptyEndpointForm(env) })}
         >
           Подключить систему
         </Button>
@@ -83,11 +84,11 @@ export function EndpointsTab({ bid }: { bid: string }) {
             description={
               <>
                 Подключите CRM, чтобы она узнавала о бронированиях. Для демо есть мок amoCRM:{' '}
-                <Anchor href={MOCK_CRM_UI_URL} target="_blank" size="sm">
-                  localhost:4000
+                <Anchor href={env.uiUrl} target="_blank" rel="noreferrer" size="sm">
+                  {env.uiLabel}
                 </Anchor>
-                . После подключения скопируйте секрет и ID подключения в настройки мок CRM, иначе он отклонит
-                вебхуки с ошибкой 401.
+                . После подключения зарегистрируйте секрет и ID подключения в мок CRM (покажем, как), иначе он
+                отклонит вебхуки с ошибкой 401.
               </>
             }
           />
@@ -175,8 +176,9 @@ export function EndpointsTab({ bid }: { bid: string }) {
 }
 
 /**
- * The bundled mock CRM verifies webhook signatures with ONE secret and signs inbound events for ONE endpoint id.
- * A newly connected endpoint has its own secret, so the admin must paste it there — otherwise every delivery gets 401.
+ * The bundled mock CRM accepts a webhook only when one of the secrets registered in it verifies the signature (the
+ * seed registers the demo endpoint). A newly connected endpoint has its own secret, so it is registered too: pasted
+ * into the mock's settings form, or — when the mock is served by this same deployment — sent there in one click.
  */
 function MockCrmSetup({
   bid,
@@ -189,23 +191,67 @@ function MockCrmSetup({
   knownSecret: string | null;
   onDone: () => void;
 }) {
+  const env = mockCrmEnv();
   const fetched = useEndpointSecret(bid, endpointId, knownSecret === null);
   const secret = knownSecret ?? fetched.data?.secret ?? null;
+  const [register, setRegister] = useState<
+    { state: 'idle' | 'busy' | 'done' } | { state: 'error'; message: string }
+  >({ state: 'idle' });
+  const registerInMock = async () => {
+    if (!secret || !env.sameOrigin) return;
+    setRegister({ state: 'busy' });
+    try {
+      const res = await fetch(`${env.uiUrl}api/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ secret, endpoint_id: endpointId }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setRegister({ state: 'done' });
+    } catch (err) {
+      setRegister({
+        state: 'error',
+        message: `Мок CRM не ответил (${err instanceof Error ? err.message : String(err)}) — вставьте секрет и ID вручную.`,
+      });
+    }
+  };
   return (
     <Stack data-testid="mock-crm-setup">
       <Text size="sm">
-        Мок CRM проверяет подпись вебхуков одним секретом. Чтобы он принимал события этого подключения и мог
-        отправлять входящие события обратно:
+        Мок CRM принимает вебхук, только если его подпись проверяется одним из зарегистрированных в нём
+        секретов. Подключений может быть несколько (например, демо-студия и ваш бизнес) — добавьте это:
       </Text>
+      {env.sameOrigin && (
+        <Group gap="sm">
+          <Button
+            size="xs"
+            onClick={() => void registerInMock()}
+            loading={register.state === 'busy'}
+            disabled={!secret || register.state === 'done'}
+            leftSection={register.state === 'done' ? <IconCheck size={14} /> : undefined}
+          >
+            {register.state === 'done' ? 'Зарегистрировано в мок CRM' : 'Зарегистрировать в мок CRM'}
+          </Button>
+          <Text size="xs" c="dimmed">
+            или вручную, по шагам ниже
+          </Text>
+        </Group>
+      )}
+      {register.state === 'error' && (
+        <Alert color="red" p="xs">
+          <Text size="sm">{register.message}</Text>
+        </Alert>
+      )}
       <Stack gap={4} component="ol" style={{ paddingLeft: 20, margin: 0 }}>
         <Text component="li" size="sm">
           Откройте мок CRM:{' '}
-          <Anchor href={MOCK_CRM_UI_URL} target="_blank" rel="noreferrer" size="sm">
-            {MOCK_CRM_UI_URL.replace('http://', '')}
+          <Anchor href={env.uiUrl} target="_blank" rel="noreferrer" size="sm">
+            {env.uiLabel}
           </Anchor>
         </Text>
         <Text component="li" size="sm">
-          В блоке настроек вставьте секрет и ID подключения ниже и нажмите «Сохранить».
+          В блоке «Настройки» вставьте секрет и ID подключения ниже и нажмите «Сохранить» — подключение
+          появится в списке, остальные продолжат работать.
         </Text>
         <Text component="li" size="sm">
           Создайте или измените бронирование — событие появится в мок CRM, а в журнале доставок будет
@@ -216,8 +262,10 @@ function MockCrmSetup({
       <CopyField label="ID подключения (endpoint_id)" value={endpointId} size="sm" />
       <Alert color="yellow" icon={<IconAlertTriangle size={18} />} p="sm">
         <Text size="sm">
-          Мок CRM хранит только одно подключение: после замены секрета демо-подключение другого бизнеса
-          (например, «Студия Ипанема (демо)») начнёт получать 401, пока вы не вернёте его секрет.
+          Мок CRM хранит подключения в памяти: после его перезапуска
+          {env.local ? '' : ' (на бесплатном Render — после засыпания сервиса)'} зарегистрируйте подключение
+          снова; демо-подключение восстанавливается само. Недоставленные события можно повторить из журнала
+          доставок.
         </Text>
       </Alert>
       <Group justify="flex-end">
@@ -288,8 +336,8 @@ function EndpointCard({
         {isMockCrmUrl(ep.url) && (
           <Group gap="xs">
             <Text size="xs" c="dimmed">
-              Это мок CRM: в его настройках должны стоять секрет и ID этого подключения, иначе вебхуки получат
-              401.
+              Это мок CRM: секрет и ID этого подключения должны быть зарегистрированы в нём, иначе вебхуки
+              получат 401.
             </Text>
             <Anchor component="button" type="button" size="xs" onClick={onMockSetup}>
               Как настроить мок CRM
@@ -404,6 +452,7 @@ function EndpointFormView({
 }) {
   const [v, setV] = useState(initial);
   const [submitted, setSubmitted] = useState(false);
+  const env = mockCrmEnv();
   const errors = submitted ? validateEndpoint(v) : {};
   return (
     <form
@@ -437,11 +486,11 @@ function EndpointFormView({
           required
         />
         <Group gap="xs">
-          {MOCK_CRM_URLS.map((u) => (
+          {env.presets.map((u) => (
             <Button
               key={u.url}
               size="compact-xs"
-              variant="light"
+              variant={v.url.trim() === u.url ? 'filled' : 'light'}
               onClick={() => setV((s) => ({ ...s, url: u.url }))}
             >
               {u.label}
@@ -450,7 +499,11 @@ function EndpointFormView({
         </Group>
         {isMockCrmUrl(v.url) && (
           <Text size="xs" c="dimmed">
-            После сохранения покажем секрет и ID — их нужно вставить в настройки мок CRM (localhost:4000).
+            После сохранения покажем секрет и ID — их нужно зарегистрировать в мок CRM (
+            <Anchor href={env.uiUrl} target="_blank" rel="noreferrer" size="xs">
+              {env.uiLabel}
+            </Anchor>
+            ).
           </Text>
         )}
         <Checkbox.Group

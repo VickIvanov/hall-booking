@@ -91,7 +91,12 @@ export const WebhookDeliveryDto = z.object({
   event_type: WebhookEventType,
   booking_id: Uuid,
   status: DeliveryStatus,
+  /** Attempts of the current run (the retry budget; a manual retry starts a new run at 0). */
   attempts: z.number().int(),
+  /** Every attempt ever made, across manual retries. */
+  total_attempts: z.number().int(),
+  /** How many times the delivery was re-queued manually. */
+  manual_retries: z.number().int(),
   next_attempt_at: IsoDateTime.nullable(),
   last_attempt_at: IsoDateTime.nullable(),
   last_status_code: z.number().int().nullable(),
@@ -105,7 +110,8 @@ export type DeliveryListResponse = z.infer<typeof DeliveryListResponse>;
 // GET /deliveries/:id → WebhookDeliveryDetailDto (includes the payload that is/was sent)
 export const WebhookDeliveryDetailDto = WebhookDeliveryDto.extend({ payload: WebhookPayload });
 export type WebhookDeliveryDetailDto = z.infer<typeof WebhookDeliveryDetailDto>;
-// POST /deliveries/:id/retry → WebhookDeliveryDto (status → pending, next_attempt_at = now, attempts reset, sent with
+// POST /deliveries/:id/retry → WebhookDeliveryDto (status → pending, next_attempt_at = now, a new attempt budget:
+// attempts = 0, manual_retries + 1; total_attempts and the last response / error are kept; sent with
 // X-Webhook-Replay: 1; delivered → 409 INVALID_TRANSITION; attempt in flight → 409 IN_FLIGHT)
 
 // ── Inbound: POST /api/v1/integrations/inbound/:endpointId  (no session; HMAC-signed with endpoint secret,
@@ -164,6 +170,9 @@ export const InboundEventDto = z.object({
   result_body: z.unknown(),
   payload: z.unknown(),
   received_at: IsoDateTime,
+  /** Repeats of this event id answered with the stored result (no second effect); 0 = received once. */
+  duplicate_count: z.number().int(),
+  last_duplicate_at: IsoDateTime.nullable(),
 });
 export type InboundEventDto = z.infer<typeof InboundEventDto>;
 export const InboundEventListQuery = z.object({

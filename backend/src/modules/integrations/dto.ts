@@ -53,6 +53,8 @@ export interface DeliveryRow {
   aggregate_id: string;
   status: DeliveryStatus;
   attempts: number;
+  total_attempts: number;
+  manual_retries: number;
   next_attempt_at: Date;
   last_attempt_at: Date | null;
   last_status_code: number | null;
@@ -72,6 +74,8 @@ export function toDeliveryDto(row: DeliveryRow): WebhookDeliveryDto {
     booking_id: row.aggregate_id,
     status: row.status,
     attempts: row.attempts,
+    total_attempts: row.total_attempts,
+    manual_retries: row.manual_retries,
     // Parked behind a paused endpoint → no scheduled time.
     next_attempt_at: scheduled && row.next_attempt_at < PAUSED_UNTIL ? toIso(row.next_attempt_at) : null,
     last_attempt_at: toIso(row.last_attempt_at),
@@ -92,6 +96,8 @@ export interface InboundEventRow {
   result_body: unknown;
   payload: unknown;
   received_at: Date;
+  duplicate_count: number;
+  last_duplicate_at: Date | null;
 }
 
 export function toInboundEventDto(row: InboundEventRow): InboundEventDto {
@@ -105,6 +111,8 @@ export function toInboundEventDto(row: InboundEventRow): InboundEventDto {
     result_body: row.result_body,
     payload: row.payload,
     received_at: toIso(row.received_at),
+    duplicate_count: row.duplicate_count,
+    last_duplicate_at: toIso(row.last_duplicate_at),
   };
 }
 

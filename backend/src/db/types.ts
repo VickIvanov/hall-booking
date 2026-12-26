@@ -261,6 +261,10 @@ export interface WebhookDeliveriesTable {
   /** Current claim (lease) token; only its holder may record the attempt's outcome. */
   claim_id: string | null;
   locked_until: Timestamp | null;
+  /** Every attempt ever made (not reset by a manual retry, unlike `attempts`). */
+  total_attempts: Generated<number>;
+  /** How many times an admin re-queued the delivery. */
+  manual_retries: Generated<number>;
   /** Re-sent by a manual retry (X-Webhook-Replay: 1). */
   replay: Generated<boolean>;
 }
@@ -276,6 +280,9 @@ export interface InboundEventsTable {
   result_status: number;
   result_body: Json<unknown>;
   received_at: CreatedAt;
+  /** Repeats of this event (same endpoint + event_id) answered with the stored result. */
+  duplicate_count: Generated<number>;
+  last_duplicate_at: Timestamp | null;
 }
 
 export interface ApiKeysTable {

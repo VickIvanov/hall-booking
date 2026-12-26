@@ -5,7 +5,8 @@
  *     bad signature or unknown endpoint → 401 INVALID_SIGNATURE (unknown endpoints are not revealed).
  *  2. Dedupe: the inbound_events row (UNIQUE endpoint_id+event_id) is inserted first in the same transaction as the
  *     effect. A concurrent duplicate blocks on the unique index until the first commits, then replays the stored
- *     result — so every event has exactly one effect, and all repeats get the same status + body.
+ *     result — so every event has exactly one effect, and all repeats get the same status + body. Each repeat bumps
+ *     the row's duplicate_count (the admin log marks the event as a duplicate).
  *  3. Business outcomes are stored too: unknown booking → 404, invalid transition / fully stale event → 409
  *     (replayed on repeat), with the booking they were about. occurred_at more than 5 min ahead → 400, not stored.
  *     Unexpected errors roll everything back (nothing stored) so the sender's retry is processed normally.
@@ -246,11 +247,16 @@ export const inboundRoutes: FastifyPluginAsyncZod = async (app) => {
 
       let final = outcome;
       if (!final) {
+        // Counted on the stored row, so the inbound log shows the event as repeated (no second effect).
         const stored = await app.db
-          .selectFrom('inbound_events')
-          .select(['result_status', 'result_body'])
+          .updateTable('inbound_events')
+          .set((eb) => ({
+            duplicate_count: eb('duplicate_count', '+', 1),
+            last_duplicate_at: app.clock.now(),
+          }))
           .where('endpoint_id', '=', endpoint.id)
           .where('event_id', '=', ev.event_id)
+          .returning(['result_status', 'result_body'])
           .executeTakeFirstOrThrow();
         reply.header('Idempotent-Replayed', 'true');
         final = { status: stored.result_status, body: stored.result_body as InboundResult, replayed: true };

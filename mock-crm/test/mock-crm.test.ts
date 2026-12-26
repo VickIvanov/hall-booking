@@ -249,6 +249,22 @@ describe('mock CRM UI', () => {
     expect(res.body).toContain('Mock CRM');
     expect(res.body).toContain('/api/send-inbound');
   });
+
+  it('shows a loading indicator until the first state arrives (no empty tables on a slow start)', async () => {
+    const crm = await build();
+    const html = (await crm.inject({ method: 'GET', url: '/' })).body;
+    expect(html).toContain('<main aria-busy="true">');
+    expect(html).toMatch(/<div id="loading" role="status">.*Загружаем состояние мок CRM/);
+    expect(
+      html.match(/<tbody id="\w+"><tr><td colspan="\d" class="muted">Загрузка…<\/td><\/tr><\/tbody>/g),
+    ).toHaveLength(4);
+    // hidden once loaded (the script adds body.loaded after the first successful /api/state)
+    expect(html).toContain('body.loaded #loading { display:none; }');
+    expect(html).toContain("document.body.classList.add('loaded')");
+    // the inline script is valid JavaScript
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
+    expect(() => new Function(script)).not.toThrow();
+  });
 });
 
 describe('mock CRM access control and configuration source', () => {

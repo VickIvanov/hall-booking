@@ -288,6 +288,7 @@ export async function claimDueDeliveries(
         locked_until: leaseEnd,
         next_attempt_at: leaseEnd,
         attempts: eb('attempts', '+', 1),
+        total_attempts: eb('total_attempts', '+', 1),
         last_attempt_at: now,
         // The previous claim never reported back: keep that visible until this attempt records its outcome.
         last_error: sql<

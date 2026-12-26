@@ -62,6 +62,8 @@ function deliveriesQuery(db: Db, businessId: string) {
       'd.aggregate_id',
       'd.status',
       'd.attempts',
+      'd.total_attempts',
+      'd.manual_retries',
       'd.next_attempt_at',
       'd.last_attempt_at',
       'd.last_status_code',
@@ -300,7 +302,7 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
         tags,
         security,
         summary:
-          'Повторить доставку сейчас (dead/failed/pending → pending, счётчик попыток сброшен; в процессе → 409)',
+          'Повторить доставку сейчас (dead/failed/pending → pending, новый бюджет попыток; total_attempts и последняя ошибка сохраняются; в процессе → 409)',
         params: IdParams,
         response: { 200: WebhookDeliveryDto },
       },
@@ -329,18 +331,19 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
         // events of the same booking, which consumers resolve by booking.version. Never while an attempt is in
         // flight — a second concurrent send would race the first one's outcome. The claim is cleared: a worker
         // whose (expired) lease predates this retry can no longer record its outcome over it.
+        // History stays: total_attempts and the last response / error are kept (shown as «до повтора»).
         const res = await trx
           .updateTable('webhook_deliveries')
-          .set({
+          .set((eb) => ({
             status: 'pending',
             // Paused endpoint: parked until it is resumed (then sent right away).
             next_attempt_at: endpoint.is_active ? now : PAUSED_UNTIL,
             attempts: 0,
-            last_error: null,
+            manual_retries: eb('manual_retries', '+', 1),
             replay: true,
             claim_id: null,
             locked_until: null,
-          })
+          }))
           .where('id', '=', current.id)
           .where('business_id', '=', business.id)
           .where('status', '!=', 'delivered')
@@ -384,6 +387,8 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
           'result_body',
           'payload',
           'received_at',
+          'duplicate_count',
+          'last_duplicate_at',
         ])
         .where('business_id', '=', getBusiness(req).id);
       if (req.query.endpoint_id) query = query.where('endpoint_id', '=', req.query.endpoint_id);
