@@ -48,15 +48,18 @@ export interface CreateBookingInput {
   seriesId?: string | null;
   externalRef?: string | null;
   now: Date;
-  /** Pre-loaded hall (series creation validates many occurrences of one hall). */
+  /** Pre-loaded hall, read under lockHalls (series creation validates many occurrences of one hall). */
   preloaded?: { hall: Hall; hours: WorkingHoursRow[] };
 }
 
 /** Validates, prices (server-side), inserts and emits booking.created. Overlap → 23P01 → 409 SLOT_TAKEN. */
 export async function createBooking(trx: Trx, input: CreateBookingInput): Promise<Booking> {
   const { business, start, end, now } = input;
+  // Lock BEFORE reading the hall and its hours: hall / working-hours changes take the same lock, so a booking is
+  // always validated against settings that cannot change until it commits (and their affected_bookings report
+  // sees it). A preloaded hall must have been read under this lock too (series).
+  await lockHalls(trx, [input.preloaded?.hall.id ?? input.hallId]);
   const { hall, hours } = input.preloaded ?? (await loadHallWithHours(trx, business.id, input.hallId));
-  await lockHalls(trx, [hall.id]);
   assertSlot({ timezone: business.timezone, hall, hours, start, end, now });
 
   const pricing = await loadPricingData(trx, business.id);
@@ -302,7 +305,7 @@ export async function updateBookingDetailed(
       start,
       end,
       now,
-      current: { start: before.starts_at, end: before.ends_at },
+      current: { start: before.starts_at, end: before.ends_at, hallId: before.hall_id },
     });
     const pricing = await loadPricingData(trx, business.id);
     const breakdown = priceFor(business.timezone, hall, start, end, pricing, redeemedPromoTerms(before));
@@ -342,8 +345,9 @@ export function redeemedPromoTerms(booking: Pick<Booking, 'price_breakdown'>): P
     id: p.id,
     code: p.code,
     percent: p.percent,
-    // A fixed-amount promo keeps its granted amount (capped by the new price inside the engine).
-    amount: p.percent == null ? p.amount : null,
+    // A fixed-amount promo keeps its face value (capped by the new price inside the engine) — not the amount applied
+    // to the old price, which a cheaper original slot may have capped. Older breakdowns have only the applied amount.
+    amount: p.percent == null ? (p.face_amount ?? p.amount) : null,
   };
 }
 

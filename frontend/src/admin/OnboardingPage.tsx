@@ -23,7 +23,8 @@ import { IconCheck, IconExternalLink, IconPlus, IconTrash } from '@tabler/icons-
 import { useNavigate, Link } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { apiPaths, type BusinessDto, type HallDto } from '@hb/shared';
-import { api, errorMessage } from '../api/client';
+import { api, errorMessage, isApiError } from '../api/client';
+import { checkSlug } from './api/business';
 import { useAuth } from '../auth/useAuth';
 import { CopyField } from './components/CopyField';
 import { publicLink } from './lib/publicLink';
@@ -76,10 +77,32 @@ export function OnboardingPage() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const nextFromBusiness = () => {
+  const [checkingSlug, setCheckingSlug] = useState(false);
+  const slugTakenError = (value: string) => `Адрес /b/${value} уже занят — выберите другой`;
+
+  const nextFromBusiness = async () => {
     const errors = validateBusinessStep(name, slug);
     setBizErrors(errors);
-    if (!errors.name && !errors.slug) setStep(1);
+    if (errors.slug) setShowSlug(true);
+    if (errors.name || errors.slug) return;
+    const custom = slug.trim().toLowerCase();
+    if (custom && !business) {
+      // A taken custom address must be reported here, not after the last step.
+      setCheckingSlug(true);
+      try {
+        const res = await checkSlug(custom);
+        if (!res.available) {
+          setBizErrors({ slug: slugTakenError(custom) });
+          setShowSlug(true);
+          return;
+        }
+      } catch {
+        /* check unavailable — the server re-validates on create (409 SLUG_TAKEN brings the user back here) */
+      } finally {
+        setCheckingSlug(false);
+      }
+    }
+    setStep(1);
   };
   const nextFromHalls = () => {
     setHallsSubmitted(true);
@@ -113,6 +136,13 @@ export function OnboardingPage() {
       await qc.invalidateQueries({ queryKey: ['businesses'] });
       setStep(3);
     } catch (err) {
+      if (isApiError(err, 'SLUG_TAKEN')) {
+        // The custom address was grabbed meanwhile: back to step 1 with the error on the address field.
+        setBizErrors({ slug: slugTakenError(slug.trim().toLowerCase()) });
+        setShowSlug(true);
+        setStep(0);
+        return;
+      }
       setCreateError(errorMessage(err));
     } finally {
       setCreating(false);
@@ -154,7 +184,7 @@ export function OnboardingPage() {
                   data-autofocus
                   required
                   disabled={!!business}
-                  onKeyDown={(e) => e.key === 'Enter' && nextFromBusiness()}
+                  onKeyDown={(e) => e.key === 'Enter' && void nextFromBusiness()}
                 />
                 <Select
                   label="Часовой пояс"
@@ -183,14 +213,19 @@ export function OnboardingPage() {
                       leftSectionWidth={36}
                       placeholder="my-studio"
                       value={slug}
-                      onChange={(e) => setSlug(e.currentTarget.value.toLowerCase())}
+                      onChange={(e) => {
+                        setSlug(e.currentTarget.value.toLowerCase());
+                        if (bizErrors.slug) setBizErrors((prev) => ({ ...prev, slug: undefined }));
+                      }}
                       error={bizErrors.slug}
                       disabled={!!business}
                     />
                   </Collapse>
                 </Box>
                 <Group justify="flex-end">
-                  <Button onClick={nextFromBusiness}>Далее</Button>
+                  <Button onClick={() => void nextFromBusiness()} loading={checkingSlug}>
+                    Далее
+                  </Button>
                 </Group>
               </Stack>
             </Stepper.Step>

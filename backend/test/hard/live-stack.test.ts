@@ -2,7 +2,9 @@
  * The same hard properties over real HTTP against the running stack (docker compose: nginx → backend → Postgres).
  * Base URL: HB_LIVE_URL (default http://localhost:8080). Run with `npm run test:live -w @hb/backend`; it is excluded
  * from the default `vitest run` and FAILS (never silently skips) when the stack is not reachable.
- * Uses fresh phones and businesses per run, so it can run next to other test agents and the demo data.
+ * Uses fresh businesses per run, so it can run next to other test agents and the demo data. The two admin accounts
+ * are stable (created on the first run, reused afterwards): reruns must not spend the per-address sign-up budget
+ * (SIGNUPS_PER_IP_PER_HOUR) of the demo stack, where every host request arrives from one address.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { apiPaths } from '@hb/shared';
@@ -60,11 +62,7 @@ async function http(
 }
 
 const runId = `${Date.now().toString(36)}${process.pid.toString(36)}`;
-let phoneN = 0;
-const phone = () => `+7996${String(Date.now()).slice(-5)}${String(++phoneN).padStart(2, '0')}`;
-
-async function login(): Promise<string> {
-  const p = phone();
+async function login(p: string): Promise<string> {
   expect((await http('POST', apiPaths.otpRequest, { body: { phone: p } })).status).toBe(200);
   const v = await http('POST', apiPaths.otpVerify, { body: { phone: p, code: '0000', name: 'Live test' } });
   expect(v.status, JSON.stringify(v.body)).toBe(200);
@@ -107,8 +105,8 @@ describe(`live stack at ${BASE}`, () => {
   let B: Awaited<ReturnType<typeof business>>;
 
   beforeAll(async () => {
-    tokenA = await login();
-    tokenB = await login();
+    tokenA = await login('+79960000001');
+    tokenB = await login('+79960000002');
     A = await business(tokenA, 'a');
     B = await business(tokenB, 'b');
   });
@@ -323,5 +321,85 @@ describe(`live stack at ${BASE}`, () => {
     });
     expect(r3.status).toBe(422);
     expect((await http('GET', apiPaths.externalBookings)).status).toBe(401);
+  });
+
+  it('a newly registered business integrates with the docker mock CRM both ways (demo link keeps working)', async () => {
+    const MOCK = process.env.MOCK_CRM_URL ?? 'http://localhost:4000';
+    const mockAuth: Record<string, string> = process.env.MOCK_CRM_ADMIN_PASSWORD
+      ? {
+          authorization: `Basic ${Buffer.from(`x:${process.env.MOCK_CRM_ADMIN_PASSWORD}`).toString('base64')}`,
+        }
+      : {};
+    const mock = async (method: string, p: string, body?: unknown) => {
+      const r = await fetch(`${MOCK}${p}`, {
+        method,
+        headers: { ...mockAuth, ...(body !== undefined && { 'content-type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: r.status, body: (await r.json()) as any }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    };
+    const demoBefore = (await mock('GET', '/api/config')).body;
+
+    // The admin UI preset «Мок CRM (docker)» + the steps it shows: paste the secret and the endpoint id, «Сохранить».
+    const ep = await http('POST', apiPaths.endpoints(A.id), {
+      token: tokenA,
+      body: { name: 'Мок CRM', url: 'http://mock-crm:4000/webhooks/hall-booking' },
+    });
+    expect(ep.status, JSON.stringify(ep.body)).toBe(201);
+    const saved = await mock('POST', '/api/config', { secret: ep.body.secret, endpoint_id: ep.body.id });
+    expect(saved.status).toBe(200);
+    for (let i = 0; i < 3; i += 1) {
+      expect((await mock('GET', '/api/config')).body).toMatchObject({ endpoint_id: ep.body.id });
+    }
+
+    const created = await http('POST', apiPaths.bookings(A.id), {
+      token: tokenA,
+      body: {
+        hall_id: A.hallId,
+        // after the parallel-create window (08:00–19:00) and before the 20:00 cancel test
+        starts_at: at('19:00'),
+        ends_at: at('20:00'),
+        client_name: 'Mock CRM',
+        client_phone: '+79990001144',
+      },
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+
+    // Outbound: the worker delivers the signed webhook and the mock accepts it.
+    let delivered = false;
+    for (let i = 0; i < 40 && !delivered; i += 1) {
+      // this booking's delivery (events of earlier tests may still be fanning out to the new endpoint)
+      const d = await http(
+        'GET',
+        `${apiPaths.deliveries(A.id)}?endpoint_id=${ep.body.id}&booking_id=${created.body.id}`,
+        { token: tokenA },
+      );
+      delivered = (d.body.items as { status: string }[]).some((x) => x.status === 'delivered');
+      if (!delivered) await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(delivered).toBe(true);
+    const events = (await mock('GET', '/api/events')).body.items as {
+      booking_id: string;
+      endpoint_id: string;
+    }[];
+    expect(events.find((e) => e.booking_id === created.body.id)).toMatchObject({ endpoint_id: ep.body.id });
+
+    // Inbound: the mock's «Отменить» button for this booking goes back through this business's endpoint.
+    const sent = await mock('POST', '/api/send-inbound', {
+      type: 'booking.cancelled',
+      booking_id: created.body.id,
+      reason: 'Отменено в CRM',
+    });
+    expect(sent.body).toMatchObject({ endpoint_id: ep.body.id });
+    expect(sent.body.responses[0].status, JSON.stringify(sent.body)).toBe(200);
+    const after = await http('GET', apiPaths.booking(A.id, created.body.id), { token: tokenA });
+    expect(after.body).toMatchObject({ status: 'cancelled' });
+
+    // The seeded demo link is still known (its webhooks keep verifying); switch the active link back to it.
+    const cfg = (await mock('GET', '/api/config')).body as { links: { endpoint_id: string }[] };
+    if (demoBefore.endpoint_id) {
+      expect(cfg.links.map((l) => l.endpoint_id)).toContain(demoBefore.endpoint_id);
+      await mock('POST', '/api/config', { endpoint_id: demoBefore.endpoint_id });
+    }
   });
 });

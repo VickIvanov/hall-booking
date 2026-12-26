@@ -433,7 +433,13 @@ describe('calculatePrice — table', () => {
         to: `${MON}T11:00`,
         promo: { id: id(701), code: 'FIX', percent: null, amount: 30_000 },
       });
-      expect(r.promo).toEqual({ id: id(701), code: 'FIX', percent: null, amount: 30_000 });
+      expect(r.promo).toEqual({
+        id: id(701),
+        code: 'FIX',
+        percent: null,
+        amount: 30_000,
+        face_amount: 30_000,
+      });
       expect(r.total).toBe(70_000);
     });
 
@@ -444,6 +450,8 @@ describe('calculatePrice — table', () => {
         promo: { id: id(702), code: 'BIG', percent: null, amount: 10_000_000 },
       });
       expect(r.promo?.amount).toBe(100_000);
+      // The face value is kept next to the capped amount (a later re-price of a longer slot re-applies it).
+      expect(r.promo?.face_amount).toBe(10_000_000);
       expect(r.total).toBe(0);
     });
 

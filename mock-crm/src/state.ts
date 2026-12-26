@@ -15,6 +15,8 @@ export interface MockConfig {
 
 export interface ReceivedEvent {
   id: string;
+  /** Link (hall-booking endpoint) whose secret verified this webhook; null = the unnamed active secret. */
+  endpoint_id: string | null;
   type: string;
   occurred_at: string;
   received_at: string;
@@ -34,12 +36,15 @@ export interface BookingView {
   ends_at: string;
   client_name: string;
   external_ref: string | null;
+  /** Link that delivered the latest snapshot — inbound events for this booking go back through it. */
+  endpoint_id: string | null;
   last_event_type: string;
   updated_at: string;
 }
 
 export interface InboundLogEntry {
   at: string;
+  endpoint_id: string;
   event_id: string;
   type: string;
   booking_id: string | null;
@@ -57,8 +62,20 @@ export interface MockStats {
   injected_failures: number;
 }
 
+/** One hall-booking integration endpoint the mock is connected to. */
+export interface MockLink {
+  endpoint_id: string;
+  secret: string;
+}
+
 export class MockState {
   config: MockConfig;
+  /**
+   * Every endpoint this mock knows (endpoint_id → secret). Several businesses can point their endpoints at one mock
+   * CRM: a webhook is accepted when any known secret verifies it. `config` holds the active link (the default for
+   * inbound events and the one shown in the settings form).
+   */
+  readonly links = new Map<string, string>();
   readonly events = new Map<string, ReceivedEvent>();
   readonly bookings = new Map<string, BookingView>();
   inbound: InboundLogEntry[] = [];
@@ -73,6 +90,41 @@ export class MockState {
       delay_ms: 0,
       ...initial,
     };
+    if (this.config.secret && this.config.endpoint_id) {
+      this.links.set(this.config.endpoint_id, this.config.secret);
+    }
+  }
+
+  /** Adds or replaces a link; `activate` also makes it the active one. */
+  upsertLink(link: MockLink, activate: boolean): void {
+    this.links.set(link.endpoint_id, link.secret);
+    if (activate) {
+      this.config.endpoint_id = link.endpoint_id;
+      this.config.secret = link.secret;
+    }
+  }
+
+  /** Secrets to verify a webhook with: every link, plus an active secret that has no endpoint id yet. */
+  candidateSecrets(): { endpoint_id: string | null; secret: string }[] {
+    const out: { endpoint_id: string | null; secret: string }[] = [...this.links].map(
+      ([endpoint_id, secret]) => ({
+        endpoint_id,
+        secret,
+      }),
+    );
+    const { secret, endpoint_id } = this.config;
+    if (secret && !out.some((c) => c.secret === secret)) out.unshift({ endpoint_id, secret });
+    return out;
+  }
+
+  /** Link to send an inbound event with: the given endpoint, else the active one. */
+  linkFor(endpointId: string | null | undefined): MockLink | null {
+    if (endpointId) {
+      const secret = this.links.get(endpointId);
+      return secret ? { endpoint_id: endpointId, secret } : null;
+    }
+    const { secret, endpoint_id } = this.config;
+    return secret && endpoint_id ? { secret, endpoint_id } : null;
   }
 
   static emptyStats(): MockStats {
@@ -87,7 +139,7 @@ export class MockState {
   }
 
   /** Records a verified webhook. Returns false for a duplicate (same event id) — no second effect. */
-  receive(payload: WebhookPayload, nowIso: string): boolean {
+  receive(payload: WebhookPayload, nowIso: string, endpointId: string | null = null): boolean {
     const existing = this.events.get(payload.id);
     if (existing) {
       existing.deliveries += 1;
@@ -101,6 +153,7 @@ export class MockState {
       occurred_at: payload.occurred_at,
       received_at: nowIso,
       source: payload.source,
+      endpoint_id: endpointId,
       booking_id: booking.id,
       payload,
       deliveries: 1,
@@ -118,6 +171,7 @@ export class MockState {
         ends_at: booking.ends_at,
         client_name: booking.client_name,
         external_ref: booking.external_ref,
+        endpoint_id: endpointId,
         last_event_type: payload.type,
         updated_at: booking.updated_at,
       });
@@ -139,7 +193,7 @@ export class MockState {
     if (this.inbound.length > 200) this.inbound.length = 200;
   }
 
-  /** Clears received data and failure injection; keeps secret / endpoint id. */
+  /** Clears received data and failure injection; keeps the links (secret / endpoint id). */
   reset(): void {
     this.events.clear();
     this.bookings.clear();
@@ -155,7 +209,14 @@ export class MockState {
     return {
       ...rest,
       secret_configured: secret != null,
-      secret_preview: secret ? `${secret.slice(0, 10)}…` : null,
+      secret_preview: secret ? preview(secret) : null,
+      links: [...this.links].map(([endpoint_id, s]) => ({
+        endpoint_id,
+        secret_preview: preview(s),
+        active: endpoint_id === this.config.endpoint_id,
+      })),
     };
   }
 }
+
+const preview = (secret: string) => `${secret.slice(0, 10)}…`;

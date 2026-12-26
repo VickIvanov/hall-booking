@@ -96,11 +96,15 @@ export async function dispatchOutbox(db: Db, now: Date, limit = 100): Promise<nu
 
     const businessIds = [...new Set(events.map((e) => e.business_id))];
     // Paused endpoints get their deliveries too, parked at PAUSED_UNTIL (out of the due scan); re-enabling the
-    // endpoint makes them due again (trigger).
+    // endpoint makes them due again (trigger). FOR SHARE: a concurrent pause / resume waits until these rows are
+    // committed, so its trigger sees (and parks / un-parks) them — without it a resume landing between this read and
+    // the commit would leave the new rows parked forever (lost wakeup).
     const endpoints = await trx
       .selectFrom('integration_endpoints')
       .select(['id', 'business_id', 'event_types', 'is_active'])
       .where('business_id', 'in', businessIds)
+      .orderBy('id')
+      .forShare()
       .execute();
 
     const rows = events.flatMap((ev) =>
@@ -480,10 +484,37 @@ function lost(deps: DeliveryDeps, d: ClaimedDelivery): 'lost' {
   return 'lost';
 }
 
-/** Deletes expired Idempotency-Key records (24h TTL). */
-export async function purgeExpiredIdempotencyKeys(db: Db, now: Date): Promise<number> {
-  const res = await db.deleteFrom('idempotency_keys').where('expires_at', '<', now).executeTakeFirst();
-  return Number(res.numDeletedRows);
+/** Rows one retention statement deletes / updates at most (short statements, bounded locks and WAL bursts). */
+export const PURGE_BATCH_SIZE = 5000;
+
+/** Runs a bounded statement until it affects fewer rows than the batch. Returns the total. */
+async function drainBatches(step: () => Promise<bigint>, batch: number): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const n = Number(await step());
+    total += n;
+    if (n < batch) return total;
+  }
+}
+
+/** Deletes expired Idempotency-Key records (24h TTL), in batches. */
+export async function purgeExpiredIdempotencyKeys(
+  db: Db,
+  now: Date,
+  batch = PURGE_BATCH_SIZE,
+): Promise<number> {
+  return drainBatches(
+    async () =>
+      (
+        await db
+          .deleteFrom('idempotency_keys')
+          .where('id', 'in', (eb) =>
+            eb.selectFrom('idempotency_keys').select('id').where('expires_at', '<', now).limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
+    batch,
+  );
 }
 
 export interface RetentionResult {
@@ -501,66 +532,141 @@ export interface RetentionResult {
 /**
  * Retention for the append-only tables: finished (delivered / dead) deliveries, dispatched outbox events that have
  * nothing left to deliver, inbound events older than `days`; expired OTP challenges / failures, dead sessions and
- * expired rate-limit buckets after a day.
+ * expired rate-limit buckets after a day. Every table is processed in batches of `batch` rows (each its own short
+ * statement), so a large backlog never becomes one huge delete.
  */
-export async function purgeOldRecords(db: Db, now: Date, days: number): Promise<RetentionResult> {
+export async function purgeOldRecords(
+  db: Db,
+  now: Date,
+  days: number,
+  batch = PURGE_BATCH_SIZE,
+): Promise<RetentionResult> {
   const cutoff = new Date(now.getTime() - days * 86_400_000);
   const dayAgo = new Date(now.getTime() - 86_400_000);
-  const n = (r: { numDeletedRows: bigint }) => Number(r.numDeletedRows);
+  const drain = (step: () => Promise<bigint>) => drainBatches(step, batch);
   // A backlog parked for an endpoint paused longer than the retention period is given up (visible as dead).
-  const pausedExpired = n(
-    await db
-      .updateTable('webhook_deliveries')
-      .set({
-        status: 'dead',
-        next_attempt_at: now,
-        last_error: `Интеграция приостановлена дольше ${days} дн. — доставка прекращена`,
-      })
-      .where('status', 'in', ['pending', 'failed'])
-      .where('next_attempt_at', '>=', PAUSED_UNTIL)
-      .where('created_at', '<', cutoff)
-      .executeTakeFirst()
-      .then((r) => ({ numDeletedRows: r.numUpdatedRows })),
+  const pausedExpired = await drain(
+    async () =>
+      (
+        await db
+          .updateTable('webhook_deliveries')
+          .set({
+            status: 'dead',
+            next_attempt_at: now,
+            last_error: `Интеграция приостановлена дольше ${days} дн. — доставка прекращена`,
+          })
+          .where('id', 'in', (eb) =>
+            eb
+              .selectFrom('webhook_deliveries')
+              .select('id')
+              .where('status', 'in', ['pending', 'failed'])
+              .where('next_attempt_at', '>=', PAUSED_UNTIL)
+              .where('created_at', '<', cutoff)
+              .limit(batch),
+          )
+          .executeTakeFirst()
+      ).numUpdatedRows,
   );
-  const deliveries = n(
-    await db
-      .deleteFrom('webhook_deliveries')
-      .where('status', 'in', ['delivered', 'dead'])
-      .where('updated_at', '<', cutoff)
-      .executeTakeFirst(),
+  const deliveries = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('webhook_deliveries')
+          .where('id', 'in', (eb) =>
+            eb
+              .selectFrom('webhook_deliveries')
+              .select('id')
+              .where('status', 'in', ['delivered', 'dead'])
+              .where('updated_at', '<', cutoff)
+              .limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const outboxEvents = n(
-    await db
-      .deleteFrom('outbox_events as o')
-      .where('o.dispatched_at', '<', cutoff)
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('webhook_deliveries as d')
-              .select(sql<number>`1`.as('one'))
-              .whereRef('d.event_id', '=', 'o.id')
-              .where('d.status', 'in', ['pending', 'failed']),
-          ),
-        ),
-      )
-      .executeTakeFirst(),
+  const outboxEvents = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('outbox_events')
+          .where('id', 'in', (eb) =>
+            eb
+              .selectFrom('outbox_events as o')
+              .select('o.id')
+              .where('o.dispatched_at', '<', cutoff)
+              .where(({ not, exists, selectFrom }) =>
+                not(
+                  exists(
+                    selectFrom('webhook_deliveries as d')
+                      .select(sql<number>`1`.as('one'))
+                      .whereRef('d.event_id', '=', 'o.id')
+                      .where('d.status', 'in', ['pending', 'failed']),
+                  ),
+                ),
+              )
+              .limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const inboundEvents = n(
-    await db.deleteFrom('inbound_events').where('received_at', '<', cutoff).executeTakeFirst(),
+  const inboundEvents = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('inbound_events')
+          .where('id', 'in', (eb) =>
+            eb.selectFrom('inbound_events').select('id').where('received_at', '<', cutoff).limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const otpChallenges = n(
-    await db.deleteFrom('otp_challenges').where('expires_at', '<', dayAgo).executeTakeFirst(),
+  const otpChallenges = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('otp_challenges')
+          .where('id', 'in', (eb) =>
+            eb.selectFrom('otp_challenges').select('id').where('expires_at', '<', dayAgo).limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const otpFailures = n(
-    await db.deleteFrom('otp_failures').where('created_at', '<', dayAgo).executeTakeFirst(),
+  const otpFailures = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('otp_failures')
+          .where('id', 'in', (eb) =>
+            eb.selectFrom('otp_failures').select('id').where('created_at', '<', dayAgo).limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const sessions = n(
-    await db
-      .deleteFrom('sessions')
-      .where((eb) => eb.or([eb('expires_at', '<', dayAgo), eb('revoked_at', '<', dayAgo)]))
-      .executeTakeFirst(),
+  const sessions = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('sessions')
+          .where('id', 'in', (eb) =>
+            eb
+              .selectFrom('sessions')
+              .select('id')
+              .where((w) => w.or([w('expires_at', '<', dayAgo), w('revoked_at', '<', dayAgo)]))
+              .limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
   );
-  const rateLimits = n(await db.deleteFrom('rate_limits').where('reset_at', '<', now).executeTakeFirst());
+  const rateLimits = await drain(
+    async () =>
+      (
+        await db
+          .deleteFrom('rate_limits')
+          .where('key', 'in', (eb) =>
+            eb.selectFrom('rate_limits').select('key').where('reset_at', '<', now).limit(batch),
+          )
+          .executeTakeFirst()
+      ).numDeletedRows,
+  );
   return {
     pausedExpired,
     deliveries,
@@ -571,4 +677,32 @@ export async function purgeOldRecords(db: Db, now: Date, days: number): Promise<
     sessions,
     rateLimits,
   };
+}
+
+/** Session advisory lock key held while one worker replica runs housekeeping. */
+export const HOUSEKEEPING_LOCK_KEY = 727_003;
+
+/**
+ * Idempotency-key expiry + retention, run by at most one worker replica at a time: the others skip (null) while the
+ * session-level advisory lock is held. Runs on one pooled connection, each batch statement committing on its own.
+ */
+export async function runHousekeeping(
+  db: Db,
+  now: Date,
+  days: number,
+  batch = PURGE_BATCH_SIZE,
+): Promise<{ idempotencyKeys: number; retention: RetentionResult } | null> {
+  return db.connection().execute(async (conn) => {
+    const { rows } = await sql<{
+      ok: boolean;
+    }>`select pg_try_advisory_lock(${HOUSEKEEPING_LOCK_KEY}) as ok`.execute(conn);
+    if (!rows[0]?.ok) return null;
+    try {
+      const idempotencyKeys = await purgeExpiredIdempotencyKeys(conn, now, batch);
+      const retention = await purgeOldRecords(conn, now, days, batch);
+      return { idempotencyKeys, retention };
+    } finally {
+      await sql`select pg_advisory_unlock(${HOUSEKEEPING_LOCK_KEY})`.execute(conn);
+    }
+  });
 }

@@ -44,7 +44,7 @@ describe('backend smoke', () => {
   it('health check hits the database', async () => {
     const res = await ctx.app.inject({ method: 'GET', url: apiPaths.health });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ ok: true });
+    expect(res.json()).toEqual({ ok: true, change_feed_lag_sec: expect.any(Number) });
   });
 
   it('unknown route → uniform 404', async () => {

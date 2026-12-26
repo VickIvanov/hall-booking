@@ -325,7 +325,14 @@ export function calculatePrice(input: PriceInput): PriceBreakdown {
     const p = input.promo;
     const raw = p.percent != null ? divRoundHalfUp(remaining * p.percent, 100) : Math.max(p.amount ?? 0, 0);
     const amount = Math.min(raw, remaining);
-    promo = { id: p.id, code: p.code, percent: p.percent ?? null, amount };
+    promo = {
+      id: p.id,
+      code: p.code,
+      percent: p.percent ?? null,
+      amount,
+      // Fixed-amount promo: its face value, re-applied (capped again) when the booking is re-priced by a move.
+      ...(p.percent == null && { face_amount: Math.max(p.amount ?? 0, 0) }),
+    };
     remaining -= amount;
   }
 

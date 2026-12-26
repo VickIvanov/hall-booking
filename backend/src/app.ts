@@ -9,6 +9,7 @@ import {
   validatorCompiler,
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
+import { sql } from 'kysely';
 import { API_PREFIX } from '@hb/shared';
 import { trustProxySetting, type Config } from './config';
 import type { Db } from './db/index';
@@ -81,8 +82,16 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   await app.register(businessGuardPlugin);
 
   app.get('/api/health', async () => {
-    await app.db.selectNoFrom((eb) => eb.val(1).as('one')).execute();
-    return { ok: true };
+    // change_feed_lag_sec: age of the oldest transaction in the cluster that holds back the snapshot xmin. The
+    // external change feed (GET /external/bookings?cursor=…) only returns writes older than it, so this is how far
+    // the feed may lag behind (0 = no long transaction). Visible fully to a superuser / pg_read_all_stats role.
+    const { rows } = await sql<{ lag: number }>`
+      select coalesce(extract(epoch from now() - min(xact_start)), 0)::float8 as lag
+      from pg_stat_activity
+      where pid <> pg_backend_pid() and (backend_xid is not null or backend_xmin is not null)`.execute(
+      app.db,
+    );
+    return { ok: true, change_feed_lag_sec: Math.round(rows[0]?.lag ?? 0) };
   });
 
   await app.register(authRoutes, { prefix: API_PREFIX });

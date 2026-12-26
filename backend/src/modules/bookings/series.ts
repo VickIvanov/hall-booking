@@ -54,9 +54,10 @@ const conflictOf = (o: { start: Date; end: Date }, err: AppError): SeriesConflic
 
 export async function createSeries(trx: Trx, input: CreateSeriesInput): Promise<CreateSeriesResponse> {
   const { business, now } = input;
+  // Held at the top level so it survives the per-occurrence savepoint rollbacks; taken before the hall and its
+  // hours are read, so hall settings cannot change under the series (hall routes take the same lock).
+  await lockHalls(trx, [input.hallId]);
   const preloaded = await loadHallWithHours(trx, business.id, input.hallId);
-  // Held at the top level so it survives the per-occurrence savepoint rollbacks.
-  await lockHalls(trx, [preloaded.hall.id]);
   const occurrences = seriesOccurrences(
     business.timezone,
     input.firstStartsAt,

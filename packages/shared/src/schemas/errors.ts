@@ -17,7 +17,8 @@ export const ErrorCode = z.enum([
   'VERSION_CONFLICT', // 409 — optimistic lock failed; details.current_version
   'INVALID_TRANSITION', // 409 — e.g. cancelling a cancelled booking
   'STALE_EVENT', // 409 — inbound event older than events already applied for every field it sets (stored, no effect)
-  'SLUG_TAKEN', // 409
+  'SLUG_TAKEN', // 409 — also a slug another business used before (old public links keep pointing to it)
+  'TIMEZONE_HAS_BOOKINGS', // 409 — timezone change would shift future bookings; details.affected_bookings
   'HAS_DEPENDENTS', // 409 — e.g. deleting a hall/location that has bookings/halls
   'OUTSIDE_WORKING_HOURS', // 422
   'INVALID_DURATION', // 422 — below min duration or not a multiple of slot step

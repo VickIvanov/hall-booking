@@ -23,9 +23,9 @@ import { requestOtp, verifyOtp } from './otp';
  *  POST /auth/logout        → 204 (revokes current session)
  *
  * Brute force protection is layered (otp.ts): a per (IP, phone) route rate limit, caps on unused codes per
- * (phone, IP) and per phone, a per-challenge wrong-attempt lockout and a per (phone, IP) wrong-code cap. Every
- * per-client limit is keyed by the client address, so a stranger cannot lock the phone's owner out. req.ip is the
- * real client address only with a correct TRUST_PROXY (see config.ts).
+ * (phone, IP) and per phone, a per-challenge wrong-attempt lockout, a per (phone, IP) wrong-code cap and a per-phone
+ * wrong-code budget across all addresses (bounds distributed guessing; it can delay the owner by up to an hour,
+ * logged as a warning). req.ip is the real client address only with a correct TRUST_PROXY (see config.ts).
  */
 
 /** Rate-limit bucket per client IP + phone (the body schema has already normalized the phone by preHandler). */
@@ -86,6 +86,11 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
         sessionTtlDays: app.config.SESSION_TTL_DAYS,
         ip: req.ip,
         maxSignupsPerHour: app.config.SIGNUPS_PER_IP_PER_HOUR,
+        onPhoneLocked: ({ phone, failures }) =>
+          req.log.warn(
+            { phone: `${phone.slice(0, 4)}…${phone.slice(-2)}`, failures },
+            'OTP wrong-code budget of a phone exhausted (possible distributed brute force)',
+          ),
       });
       return {
         token: res.token,

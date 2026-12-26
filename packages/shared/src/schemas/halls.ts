@@ -98,7 +98,10 @@ export const AffectedBooking = z.object({
   starts_at: IsoDateTime,
   ends_at: IsoDateTime,
   client_name: z.string(),
-  /** Which rule it breaks now: OUTSIDE_WORKING_HOURS | INVALID_DURATION | HALL_INACTIVE. */
+  /**
+   * Which rule it breaks now: OUTSIDE_WORKING_HOURS | INVALID_DURATION | HALL_INACTIVE; LOCAL_TIME_SHIFT in a
+   * TIMEZONE_HAS_BOOKINGS conflict for a booking that still fits but moves on the local clock.
+   */
   code: z.string(),
   message: z.string(),
 });

@@ -7,8 +7,13 @@
  *    GET  /api/state              { config, stats, events, bookings, inbound }
  *    GET  /api/events             { items }
  *    GET  /api/config, POST /api/config { secret?, endpoint_id?, fail_next?, fail_status?, delay_ms? }
- *    POST /api/reset              clears events, stats and failure injection (keeps secret / endpoint id)
- *    POST /api/send-inbound       { type, booking_id | external_ref, status?, payment_status?, reason?, event_id?, repeat? }
+ *                                 secret + endpoint_id adds that link (or replaces its secret) and makes it active
+ *    POST /api/reset              clears events, stats and failure injection (keeps the links)
+ *    POST /api/send-inbound       { type, booking_id | external_ref, endpoint_id?, status?, payment_status?, reason?,
+ *                                   event_id?, repeat? } — sent through endpoint_id, else the link that delivered the
+ *                                   booking, else the active link
+ *  Links: one mock CRM can serve several hall-booking endpoints (e.g. the seeded demo business and a business a
+ *  reviewer registers): a webhook is accepted when any known secret verifies it.
  *  With `adminPassword` set (MOCK_CRM_ADMIN_PASSWORD), the UI and /api/* require HTTP Basic auth (any user name);
  *  the webhook receiver stays open — it authenticates every request by its HMAC signature.
  */
@@ -17,7 +22,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { apiPaths, BookingStatus, PaymentStatus, WebhookPayload } from '@hb/shared';
 import { signRequest, verifySignature, WEBHOOK_HEADERS } from '@hb/shared/webhook-signature';
-import { MockState, type MockConfig } from './state';
+import { MockState, type MockConfig, type MockLink } from './state';
 import { renderUi } from './ui';
 
 export interface MockCrmOptions {
@@ -32,8 +37,9 @@ export interface MockCrmOptions {
   /** Basic-auth password for the UI and /api/* (unset = open; bind the port to localhost then). */
   adminPassword?: string;
   /**
-   * Re-read before handling each request: returns the current { secret, endpoint_id } link (e.g. from the file the
-   * hall-booking seed writes), or null to keep the current config.
+   * Seeded link (e.g. from the file the hall-booking seed writes), polled before requests: returns { secret,
+   * endpoint_id } or null. It is only a starting value: a link is added when the source yields a new value (start,
+   * re-seed, rotated secret) and becomes active only while the user has not chosen another link via POST /api/config.
    */
   linkSource?: () => Promise<Partial<MockConfig> | null>;
 }
@@ -53,6 +59,8 @@ const ConfigBody = z.object({
 const SendInboundBody = z
   .object({
     type: z.enum(['booking.status_changed', 'booking.cancelled']),
+    /** Link to send through (must be known); default: the link that delivered the booking, else the active one. */
+    endpoint_id: z.uuid().optional(),
     booking_id: z.uuid().optional(),
     external_ref: z.string().min(1).max(200).optional(),
     status: BookingStatus.optional(),
@@ -79,6 +87,8 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
   const now = opts.now ?? (() => new Date());
   const doFetch = opts.fetch ?? globalThis.fetch;
   const target = opts.targetApiUrl.replace(/\/+$/, '');
+  /** Set once a link is chosen through POST /api/config — the seed then never takes the active slot back. */
+  let userChoseLink = false;
 
   app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
     if (err instanceof z.ZodError) {
@@ -96,11 +106,23 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
 
   if (opts.linkSource) {
     const source = opts.linkSource;
-    app.addHook('onRequest', async () => {
+    /** Last value seen from the source: only a change is applied, never on top of a user's choice. */
+    let seeded: MockLink | null = null;
+    const applySeed = async () => {
       const link = await source().catch(() => null);
-      if (link?.secret) state.config.secret = link.secret;
-      if (link?.endpoint_id) state.config.endpoint_id = link.endpoint_id;
-    });
+      if (!link?.secret || !link.endpoint_id) return;
+      if (seeded && seeded.secret === link.secret && seeded.endpoint_id === link.endpoint_id) return;
+      // Active link still the seeded one (or none) → follow the seed; a link chosen by the user stays active.
+      // Same endpoint (re-seed / rotated secret) is always refreshed.
+      const followSeed =
+        state.config.endpoint_id === null ||
+        state.config.endpoint_id === link.endpoint_id ||
+        (!userChoseLink && seeded !== null && state.config.endpoint_id === seeded.endpoint_id);
+      seeded = { secret: link.secret, endpoint_id: link.endpoint_id };
+      state.upsertLink(seeded, followSeed);
+    };
+    await applySeed();
+    app.addHook('onRequest', applySeed);
   }
 
   if (opts.adminPassword) {
@@ -135,20 +157,31 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
         state.stats.injected_failures += 1;
         return reply.status(state.config.fail_status).send({ error: 'injected failure' });
       }
-      if (!state.config.secret) {
+      const candidates = state.candidateSecrets();
+      if (candidates.length === 0) {
         state.stats.rejected_signature += 1;
         return reply.status(401).send({ error: 'secret is not configured in mock CRM' });
       }
-      const verdict = verifySignature({
-        secret: state.config.secret,
-        rawBody: raw,
-        timestamp: firstHeader(req.headers[WEBHOOK_HEADERS.timestamp]),
-        signature: firstHeader(req.headers[WEBHOOK_HEADERS.signature]),
-        nowSec: Math.floor(now().getTime() / 1000),
-      });
-      if (!verdict.ok) {
+      // Any known link may have sent it: the first secret that verifies the signature identifies the link.
+      let matched: (typeof candidates)[number] | null = null;
+      let reason = '';
+      for (const c of candidates) {
+        const verdict = verifySignature({
+          secret: c.secret,
+          rawBody: raw,
+          timestamp: firstHeader(req.headers[WEBHOOK_HEADERS.timestamp]),
+          signature: firstHeader(req.headers[WEBHOOK_HEADERS.signature]),
+          nowSec: Math.floor(now().getTime() / 1000),
+        });
+        if (verdict.ok) {
+          matched = c;
+          break;
+        }
+        reason ||= verdict.reason;
+      }
+      if (!matched) {
         state.stats.rejected_signature += 1;
-        return reply.status(401).send({ error: `invalid signature (${verdict.reason})` });
+        return reply.status(401).send({ error: `invalid signature (${reason})` });
       }
       let payload: WebhookPayload;
       try {
@@ -162,7 +195,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
         state.stats.rejected_payload += 1;
         return reply.status(400).send({ error: 'X-Webhook-Id does not match payload id' });
       }
-      const fresh = state.receive(payload, now().toISOString());
+      const fresh = state.receive(payload, now().toISOString(), matched.endpoint_id);
       return reply.status(200).send({ ok: true, duplicate: !fresh });
     });
   });
@@ -180,10 +213,27 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
   app.get('/api/config', async () => state.publicConfig());
   app.post('/api/config', async (req) => {
     const body = ConfigBody.parse(req.body ?? {});
+    const { secret, endpoint_id, ...rest } = body;
     state.config = {
       ...state.config,
-      ...Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined)),
+      ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)),
     };
+    if (secret !== undefined || endpoint_id !== undefined) {
+      userChoseLink = true;
+      const nextId = endpoint_id !== undefined ? endpoint_id : state.config.endpoint_id;
+      // Choosing a known endpoint without a secret switches to that link.
+      const nextSecret =
+        secret !== undefined
+          ? secret
+          : nextId && state.links.has(nextId)
+            ? state.links.get(nextId)!
+            : state.config.secret;
+      state.config.endpoint_id = nextId;
+      state.config.secret = nextSecret;
+      if (nextId && nextSecret) state.upsertLink({ endpoint_id: nextId, secret: nextSecret }, true);
+      // secret: null disconnects the active link (its webhooks are rejected from now on).
+      else if (secret === null && nextId) state.links.delete(nextId);
+    }
     return state.publicConfig();
   });
   app.post('/api/reset', async () => {
@@ -193,12 +243,18 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
 
   app.post('/api/send-inbound', async (req, reply) => {
     const body = SendInboundBody.parse(req.body ?? {});
-    const { secret, endpoint_id } = state.config;
-    if (!secret || !endpoint_id) {
-      return reply
-        .status(409)
-        .send({ error: { code: 'NOT_CONFIGURED', message: 'Укажите secret и endpoint_id в настройках' } });
+    const viaBooking = body.booking_id ? state.bookings.get(body.booking_id)?.endpoint_id : null;
+    const link =
+      state.linkFor(body.endpoint_id ?? viaBooking ?? null) ??
+      (body.endpoint_id ? null : state.linkFor(null));
+    if (!link) {
+      return reply.status(409).send({
+        error: body.endpoint_id
+          ? { code: 'UNKNOWN_LINK', message: 'Это подключение не настроено в мок CRM' }
+          : { code: 'NOT_CONFIGURED', message: 'Укажите secret и endpoint_id в настройках' },
+      });
     }
+    const { secret, endpoint_id } = link;
     const eventId = body.event_id ?? `crm-${randomUUID()}`;
     const event = {
       event_id: eventId,
@@ -238,6 +294,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
       responses.push({ status, body: resBody });
       state.logInbound({
         at: now().toISOString(),
+        endpoint_id,
         event_id: eventId,
         type: body.type,
         booking_id: body.booking_id ?? null,
@@ -246,7 +303,7 @@ export async function buildMockCrm(opts: MockCrmOptions): Promise<MockCrm> {
         response: resBody,
       });
     }
-    return { event_id: eventId, url, responses };
+    return { event_id: eventId, endpoint_id, url, responses };
   });
 
   app.get('/', async (_req, reply) => reply.type('text/html; charset=utf-8').send(renderUi()));

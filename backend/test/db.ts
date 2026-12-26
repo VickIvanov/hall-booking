@@ -1,8 +1,9 @@
 /**
- * Per-test-file databases on the docker Postgres (5433):
+ * Per-test-file databases on a throwaway docker Postgres of their own (compose service `postgres-test`, 5434, tmpfs —
+ * never the demo cluster on 5433, whose change feed test transactions would hold back):
  *  - a migrated template `hb_tpl_<hash of migrations>` is created once (advisory-locked, shared by concurrent runs);
  *  - each test file clones it into `hb_test_<pid>_<rand>` and drops it (WITH FORCE) at the end;
- *  - databases left by dead processes are dropped opportunistically.
+ *  - databases left by dead processes and templates of older migration sets are dropped opportunistically.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -11,7 +12,8 @@ import pg from 'pg';
 import { createDb, type Db } from '../src/db/index';
 import { MIGRATIONS_DIR, runMigrations } from '../src/db/migrate';
 
-export const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://hb:hb@localhost:5433/postgres';
+export const DEFAULT_ADMIN_URL = 'postgres://hb:hb@localhost:5434/postgres';
+export const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? DEFAULT_ADMIN_URL;
 
 function urlFor(dbName: string): string {
   const u = new URL(ADMIN_URL);
@@ -45,6 +47,15 @@ export async function ensureTemplate(): Promise<string> {
   await withAdmin(async (c) => {
     await c.query('SELECT pg_advisory_lock(727002)');
     try {
+      // Templates of other migration sets are dead weight (one per migrations change); one still being cloned by a
+      // concurrent run of another checkout stays (DROP fails while in use) and goes next time.
+      const stale = await c.query<{ datname: string }>(
+        "SELECT datname FROM pg_database WHERE datname ~ '^hb_tpl_[0-9a-f]{12}$' AND datname <> $1",
+        [name],
+      );
+      for (const { datname } of stale.rows) {
+        await c.query(`DROP DATABASE IF EXISTS "${datname}"`).catch(() => {});
+      }
       const exists = await c.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
       if (exists.rowCount) return;
       const building = `${name}_build_${process.pid}`;

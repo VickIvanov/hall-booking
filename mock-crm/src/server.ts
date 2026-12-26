@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { buildMockCrm } from './app';
 import type { MockConfig } from './state';
 
@@ -7,16 +7,22 @@ const sharedFile = process.env.MOCK_CRM_SHARED_FILE;
 
 /**
  * The secret / endpoint id are never baked into the code: MOCK_CRM_WEBHOOK_SECRET / MOCK_CRM_ENDPOINT_ID from env,
- * or the link file the hall-booking seed writes (MOCK_CRM_SHARED_FILE, re-read on every request so a re-seed or a
- * rotated secret is picked up without a restart). Without either, it can still be configured via POST /api/config.
+ * or the link file the hall-booking seed writes (MOCK_CRM_SHARED_FILE). The file is a starting value: it is parsed
+ * again only when its mtime changes (a re-seed or a rotated demo secret), and the app adds it as one more link
+ * without replacing links configured via POST /api/config.
  */
+let cached: { mtimeMs: number; link: Partial<MockConfig> | null } | null = null;
 async function readLink(): Promise<Partial<MockConfig> | null> {
   if (!sharedFile) return null;
+  const { mtimeMs } = await stat(sharedFile);
+  if (cached?.mtimeMs === mtimeMs) return cached.link;
   const raw = JSON.parse(await readFile(sharedFile, 'utf8')) as { secret?: unknown; endpoint_id?: unknown };
-  return {
+  const link = {
     ...(typeof raw.secret === 'string' && { secret: raw.secret }),
     ...(typeof raw.endpoint_id === 'string' && { endpoint_id: raw.endpoint_id }),
   };
+  cached = { mtimeMs, link };
+  return link;
 }
 
 const app = await buildMockCrm({

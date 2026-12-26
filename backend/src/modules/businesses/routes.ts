@@ -15,16 +15,22 @@ import {
   SlugCheckQuery,
   SlugCheckResponse,
   UpdateBusinessBody,
+  UpdateBusinessResponse,
   UpdateLocationBody,
+  type AffectedBooking,
 } from '@hb/shared';
 import type { DbOrTrx } from '../../db/index';
+import type { Business } from '../../db/types';
 import { requireUser } from '../../lib/auth';
 import { getBusiness, requireRole } from '../../lib/business-guard';
 import { errors } from '../../lib/errors';
 import { isPgError } from '../../lib/pg-errors';
 import { withTx } from '../../lib/tx';
+import { lockHalls } from '../bookings/service';
+import { strandedBookings } from '../bookings/validation';
 import { businessAnalytics } from './analytics';
 import { hallRoutes } from './hall-routes';
+import { isSlugTaken } from './lookup';
 import { toBusinessDto } from './mappers';
 import { findFreeSlug, isValidSlug, slugify } from './slug';
 
@@ -57,6 +63,61 @@ async function locationDto(db: DbOrTrx, businessId: string, id: string): Promise
     .executeTakeFirst();
   if (!row) throw errors.notFound('Локация не найдена');
   return row;
+}
+
+/** Most bookings listed in a TIMEZONE_HAS_BOOKINGS conflict. */
+const TZ_CONFLICT_LIST_LIMIT = 200;
+
+/** Takes the booking writers' lock of every hall of the business (before any row lock — same order as they do). */
+async function lockAllHalls(trx: Parameters<typeof lockHalls>[0], businessId: string): Promise<void> {
+  const halls = await trx.selectFrom('halls').select('id').where('business_id', '=', businessId).execute();
+  await lockHalls(
+    trx,
+    halls.map((h) => h.id),
+  );
+}
+
+/**
+ * Future live bookings of the business judged in `timezone`: their instants stay, so their local time moves. Each is
+ * reported with the hall rule it breaks there, or LOCAL_TIME_SHIFT when it still fits. Call under lockAllHalls, so
+ * no booking can be created meanwhile against the hours being reinterpreted.
+ */
+async function timezoneImpact(
+  trx: Parameters<typeof lockHalls>[0],
+  business: Pick<Business, 'id'>,
+  timezone: string,
+  now: Date,
+): Promise<{ all: AffectedBooking[]; stranded: AffectedBooking[] }> {
+  const future = await trx
+    .selectFrom('bookings')
+    .select(['id', 'hall_id', 'starts_at', 'ends_at', 'client_name'])
+    .where('business_id', '=', business.id)
+    .where('status', '<>', 'cancelled')
+    .where('ends_at', '>', now)
+    .orderBy('starts_at')
+    .execute();
+  const violations = new Map<string, { code: string; message: string }>();
+  for (const hallId of new Set(future.map((b) => b.hall_id))) {
+    for (const { booking, violation } of await strandedBookings(
+      trx,
+      { id: business.id, timezone },
+      hallId,
+      now,
+    )) {
+      violations.set(booking.id, { code: violation.code, message: violation.message });
+    }
+  }
+  const all = future.map((b) => ({
+    id: b.id,
+    starts_at: b.starts_at.toISOString(),
+    ends_at: b.ends_at.toISOString(),
+    client_name: b.client_name,
+    ...(violations.get(b.id) ?? {
+      code: 'LOCAL_TIME_SHIFT',
+      message: 'Остаётся в рабочих часах, но местное время начала изменится',
+    }),
+  }));
+  return { all, stranded: all.filter((b) => violations.has(b.id)) };
 }
 
 const businessRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -134,12 +195,7 @@ const businessRoutes: FastifyPluginAsyncZod = async (app) => {
       const slug = req.query.slug.trim().toLowerCase();
       const valid = isValidSlug(slug);
       if (!valid) return { slug, valid, available: false };
-      const taken = await app.db
-        .selectFrom('businesses')
-        .select('id')
-        .where('slug', '=', slug)
-        .executeTakeFirst();
-      return { slug, valid, available: !taken };
+      return { slug, valid, available: !(await isSlugTaken(app.db, slug)) };
     },
   );
 
@@ -160,21 +216,56 @@ const businessRoutes: FastifyPluginAsyncZod = async (app) => {
         ...secured('businesses'),
         params: BusinessParams,
         body: UpdateBusinessBody,
-        response: { 200: BusinessDto },
+        response: { 200: UpdateBusinessResponse },
       },
     },
-    async (req) => {
+    async (req): Promise<UpdateBusinessResponse> => {
       requireRole(req, ['owner']);
       const business = getBusiness(req);
-      const changes = Object.fromEntries(Object.entries(req.body).filter(([, v]) => v !== undefined));
+      const { confirm_timezone_change: confirmed, ...body } = req.body;
+      const changes = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));
       if (Object.keys(changes).length === 0) return toDto(business, req.memberRole!);
-      const row = await app.db
-        .updateTable('businesses')
-        .set(changes)
-        .where('id', '=', business.id)
-        .returningAll()
-        .executeTakeFirstOrThrow();
-      return toDto(row, req.memberRole!);
+      return withTx(app.db, async (trx) => {
+        const tzChange = body.timezone !== undefined && body.timezone !== business.timezone;
+        if (tzChange) await lockAllHalls(trx, business.id);
+        // NO KEY UPDATE: booking inserts (FK key-share on the business row) are not blocked by this lock.
+        const current = await trx
+          .selectFrom('businesses')
+          .selectAll()
+          .where('id', '=', business.id)
+          .forNoKeyUpdate()
+          .executeTakeFirstOrThrow();
+        let affected: AffectedBooking[] | undefined;
+        if (tzChange && body.timezone !== undefined && body.timezone !== current.timezone) {
+          // Bookings keep their instants, so a new timezone moves them on the local clock (working hours, tariffs,
+          // calendar). Never silently: refuse while future bookings exist unless the change is confirmed, and
+          // report the ones that no longer fit their hall.
+          const impact = await timezoneImpact(trx, current, body.timezone, app.clock.now());
+          if (impact.all.length > 0 && !confirmed) {
+            throw errors.conflict(
+              'TIMEZONE_HAS_BOOKINGS',
+              `Смена часового пояса сдвинет местное время ${impact.all.length} будущих бронирований` +
+                (impact.stranded.length > 0
+                  ? ` (${impact.stranded.length} окажутся вне рабочих часов или сетки зала)`
+                  : '') +
+                '. Перенесите или отмените их, либо подтвердите смену',
+              {
+                total: impact.all.length,
+                stranded: impact.stranded.length,
+                affected_bookings: impact.all.slice(0, TZ_CONFLICT_LIST_LIMIT),
+              },
+            );
+          }
+          affected = impact.stranded;
+        }
+        const row = await trx
+          .updateTable('businesses')
+          .set(changes)
+          .where('id', '=', business.id)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+        return { ...toDto(row, req.memberRole!), ...(affected && { affected_bookings: affected }) };
+      });
     },
   );
 

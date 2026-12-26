@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Group, Select, Text } from '@mantine/core';
+import { Select, SimpleGrid, Text } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
 import { minutesToHm, type HallDto } from '@hb/shared';
 import { fromDateString, toDateString } from './dayRange';
@@ -24,9 +24,12 @@ export function SlotPicker({
   const startData = useMemo(() => {
     const list = options.starts.map((s) => ({ value: String(s), label: label(s) }));
     if (value.start !== null && !options.starts.includes(value.start))
-      list.unshift({ value: String(value.start), label: `${label(value.start)} — недоступно` });
+      list.unshift({
+        value: String(value.start),
+        label: `${label(value.start)} — ${options.startProblem?.short ?? 'недоступно'}`,
+      });
     return list;
-  }, [options.starts, value.start]);
+  }, [options.starts, options.startProblem, value.start]);
   const awaitingStart = value.start === null && options.starts.length > 0;
   const durationData = useMemo(() => {
     const list = options.durations.map((d) => ({
@@ -60,7 +63,8 @@ export function SlotPicker({
         minDate={minDate}
         required
       />
-      <Group grow align="flex-start">
+      {/* Stacked on phones so option text («18:00 — занято») is never clipped. */}
+      <SimpleGrid cols={{ base: 1, xs: 2 }} spacing="sm" data-testid="slot-time-fields">
         <Select
           label="Начало"
           data={startData}
@@ -92,7 +96,7 @@ export function SlotPicker({
           disabled={value.start === null}
           required
         />
-      </Group>
+      </SimpleGrid>
       {options.problem && !options.loading && value.hallId && (
         // A fresh form with nothing chosen yet is a hint, not a warning.
         <Text

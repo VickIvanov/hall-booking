@@ -6,6 +6,13 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().default(3000),
   HOST: z.string().default('0.0.0.0'),
   DATABASE_URL: z.string().default('postgres://hb:hb@localhost:5433/hb'),
+  /** Per-statement limit of app connections, ms (0 = off). */
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().nonnegative().default(30_000),
+  /**
+   * Idle-in-transaction limit of app connections, ms (0 = off). An open transaction holds back the cluster-wide xmin
+   * that the external change feed waits for; this bounds how long a leaked one can stall it.
+   */
+  DB_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().nonnegative().default(60_000),
   PUBLIC_WEB_URL: z.string().default('http://localhost:8080'),
   PUBLIC_API_URL: z.string().default('http://localhost:8080'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),

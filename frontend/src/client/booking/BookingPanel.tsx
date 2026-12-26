@@ -49,7 +49,12 @@ export function BookingPanel(props: BookingPanelProps) {
   const auth = useAuth();
   const queryClient = useQueryClient();
   const [promoInput, setPromoInput] = useState('');
+  /** The code the user applied (sent with the quote; with the booking only while the server has not rejected it). */
   const [promo, setPromo] = useState<string | undefined>(undefined);
+  /** The applied code refused by the booking request itself (e.g. used up meanwhile), with the server message. */
+  const [bookingRejectedPromo, setBookingRejectedPromo] = useState<{ code: string; message: string } | null>(
+    null,
+  );
   const [comment, setComment] = useState('');
   const [name, setName] = useState('');
   const tz = business.timezone;
@@ -69,6 +74,15 @@ export function BookingPanel(props: BookingPanelProps) {
   // Ignore a stale placeholder quote that belongs to a different time range.
   const currentQuote = quote.data && isSameRange(quote.data, range) ? quote.data : undefined;
 
+  // A code the server rejected is never sent with the booking: the client would book at full price unknowingly.
+  const quotedPromoError = promo && !quote.isPlaceholderData ? (currentQuote?.promo_error ?? null) : null;
+  const promoRejection =
+    quotedPromoError ??
+    (promo && bookingRejectedPromo && bookingRejectedPromo.code === promo
+      ? bookingRejectedPromo.message
+      : null);
+  const acceptedPromo = promo && !promoRejection ? promo : undefined;
+
   const needsName = auth.isAuthenticated && !auth.user?.name;
   const create = useMutation({
     mutationFn: () =>
@@ -77,7 +91,7 @@ export function BookingPanel(props: BookingPanelProps) {
         starts_at: range.starts_at,
         ends_at: range.ends_at,
         comment: comment.trim() || null,
-        ...(promo ? { promo_code: promo } : {}),
+        ...(acceptedPromo ? { promo_code: acceptedPromo } : {}),
         ...(needsName ? { client_name: name.trim() } : {}),
       }),
     meta: { silent: true },
@@ -89,13 +103,23 @@ export function BookingPanel(props: BookingPanelProps) {
     },
     onError: (err) => {
       if (isApiError(err, 'SLOT_TAKEN')) props.onSlotTaken();
-      if (isApiError(err, 'PROMO_INVALID')) setPromo(undefined);
+      if (isApiError(err, 'PROMO_INVALID') && promo)
+        setBookingRejectedPromo({ code: promo, message: errorMessage(err) });
     },
   });
 
   const total = currentQuote?.total ?? props.estimate;
   const noOnlineCancel = cancelDeadlinePassed(range.starts_at, business.cancel_policy_hours);
-  const promoError = currentQuote?.promo_error ?? null;
+  const typedPromo = promoInput.trim().toUpperCase();
+  const promoError = typedPromo === promo ? promoRejection : null;
+  // A code in the field that is not the applied one (rejected, or typed but not applied) blocks the booking:
+  // otherwise the client would book at full price believing the code counts.
+  const promoUnapplied = typedPromo !== '' && typedPromo !== acceptedPromo;
+  const promoHint = promoUnapplied
+    ? promoError
+      ? 'Исправьте или очистите промокод, чтобы забронировать без него'
+      : 'Нажмите «Применить», чтобы учесть промокод, или очистите поле'
+    : null;
 
   return (
     <Stack gap="sm">
@@ -151,6 +175,7 @@ export function BookingPanel(props: BookingPanelProps) {
         onSubmit={(e) => {
           e.preventDefault();
           setPromo(promoInput.trim().toUpperCase() || undefined);
+          setBookingRejectedPromo(null);
         }}
       >
         <Group gap="xs" align="flex-start" wrap="nowrap">
@@ -158,7 +183,11 @@ export function BookingPanel(props: BookingPanelProps) {
             placeholder="Промокод"
             aria-label="Промокод"
             value={promoInput}
-            onChange={(e) => setPromoInput(e.currentTarget.value)}
+            onChange={(e) => {
+              const value = e.currentTarget.value;
+              setPromoInput(value);
+              if (!value.trim()) setPromo(undefined); // an emptied field means «no promo code»
+            }}
             error={promoError}
             style={{ flex: 1 }}
             size="sm"
@@ -201,7 +230,7 @@ export function BookingPanel(props: BookingPanelProps) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate();
+            if (!promoUnapplied) create.mutate();
           }}
         >
           <Stack gap="sm">
@@ -225,14 +254,24 @@ export function BookingPanel(props: BookingPanelProps) {
               maxRows={4}
               maxLength={1000}
             />
-            {create.isError && (
+            {create.isError && !isApiError(create.error, 'PROMO_INVALID') && (
               <Alert color="red" icon={<IconAlertCircle size={18} />}>
                 {isApiError(create.error, 'SLOT_TAKEN')
                   ? 'Это время только что заняли. Выберите другое время.'
                   : errorMessage(create.error)}
               </Alert>
             )}
-            <Button type="submit" size="md" loading={create.isPending} disabled={needsName && !name.trim()}>
+            {promoHint && (
+              <Text size="xs" c="orange.8" data-testid="promo-hint">
+                {promoHint}
+              </Text>
+            )}
+            <Button
+              type="submit"
+              size="md"
+              loading={create.isPending}
+              disabled={(needsName && !name.trim()) || promoUnapplied}
+            >
               Забронировать{total != null && currentQuote ? ` за ${formatRub(total)}` : ''}
             </Button>
             <Text size="xs" c="dimmed" ta="center">

@@ -363,6 +363,69 @@ describe('BusinessPage /b/:slug', () => {
     expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(150000));
   });
 
+  it('a rejected promo code is never sent: booking is blocked until the field is fixed or cleared', async () => {
+    setToken('tkn');
+    const { calls } = mockApi(baseRoutes());
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    const field = within(drawer).getByLabelText('Промокод');
+    await user.type(field, 'NOPE');
+    // Typed but not applied: booking would silently ignore it, so it is blocked with a hint.
+    expect(within(drawer).getByRole('button', { name: /Забронировать/ })).toBeDisabled();
+    expect(within(drawer).getByTestId('promo-hint')).toHaveTextContent('Нажмите «Применить»');
+
+    await user.click(within(drawer).getByRole('button', { name: 'Применить' }));
+    expect(await within(drawer).findByText('Промокод не найден')).toBeInTheDocument();
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    const submit = within(drawer).getByRole('button', { name: /Забронировать/ });
+    expect(submit).toBeDisabled();
+    expect(within(drawer).getByTestId('promo-hint')).toHaveTextContent('очистите промокод');
+    await user.click(submit);
+    expect(calls.filter((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG))).toHaveLength(
+      0,
+    );
+
+    // Clearing the field explicitly means «no promo»: booking goes through without a promo code.
+    await user.clear(field);
+    expect(field).not.toHaveAttribute('aria-invalid', 'true');
+    await waitFor(() => expect(within(drawer).getByRole('button', { name: /Забронировать/ })).toBeEnabled());
+    await user.click(within(drawer).getByRole('button', { name: /Забронировать/ }));
+    await screen.findByTestId('booking-success');
+    const bookings = calls.filter((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG));
+    expect(bookings).toHaveLength(1);
+    expect(bookings[0]!.body).not.toHaveProperty('promo_code');
+  });
+
+  it('PROMO_INVALID on create keeps the error on the field and blocks a second silent full-price tap', async () => {
+    setToken('tkn');
+    const { calls } = mockApi(
+      baseRoutes({ create: () => apiError(422, 'PROMO_INVALID', 'Промокод больше не действует') }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await slot('09:00'));
+    await user.click(screen.getByRole('button', { name: 'Продолжить' }));
+    const drawer = await screen.findByRole('dialog');
+    const field = within(drawer).getByLabelText('Промокод');
+    await user.type(field, 'sale10');
+    await user.click(within(drawer).getByRole('button', { name: 'Применить' }));
+    await waitFor(() => expect(within(drawer).getByTestId('total')).toHaveTextContent(formatRub(135000)));
+    await user.click(within(drawer).getByRole('button', { name: /Забронировать/ }));
+
+    expect(await within(drawer).findByText('Промокод больше не действует')).toBeInTheDocument();
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(field).toHaveValue('sale10');
+    const submit = within(drawer).getByRole('button', { name: /Забронировать/ });
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(calls.filter((c) => c.method === 'POST' && c.path === apiPaths.publicBookings(SLUG))).toHaveLength(
+      1,
+    );
+  });
+
   it('asks for a name when the account has none and sends it', async () => {
     setToken('tkn');
     const { calls } = mockApi(baseRoutes({ me: () => json({ ...ME, user: { ...ME.user, name: null } }) }));

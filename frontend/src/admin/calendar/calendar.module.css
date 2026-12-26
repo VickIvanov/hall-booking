@@ -170,3 +170,11 @@
   z-index: 2;
   pointer-events: none;
 }
+
+/* Free time where no minimum-length booking can start (only the end of a booking may fall here). */
+.endOnly {
+  cursor: default;
+  background: var(--mantine-color-white);
+  background-image: radial-gradient(var(--mantine-color-gray-3) 1px, transparent 1px);
+  background-size: 6px 6px;
+}

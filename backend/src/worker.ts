@@ -10,6 +10,7 @@
  *    base·2^(attempts-1) with jitter, → dead after WEBHOOK_MAX_ATTEMPTS. See integrations/delivery.ts.
  *  - housekeeping: expired idempotency keys, retention of finished deliveries / outbox / inbound / OTP / sessions.
  */
+import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import pino, { type Logger } from 'pino';
 import { loadConfig, type Config } from './config';
@@ -19,8 +20,7 @@ import {
   claimDueDeliveries,
   dispatchOutbox,
   LEASE_GRACE_MS,
-  purgeExpiredIdempotencyKeys,
-  purgeOldRecords,
+  runHousekeeping,
   type DeliveryDeps,
 } from './modules/integrations/delivery';
 import type { ResolveHost } from './lib/url-guard';
@@ -40,6 +40,8 @@ export interface WorkerDeps {
   resolveHost?: ResolveHost;
   /** Purges / retention once a minute (default true; tests with a fake clock turn it off). */
   housekeeping?: boolean;
+  /** Called after every completed continuous-mode pass (liveness heartbeat). */
+  onPass?: () => void;
 }
 
 export interface TickResult {
@@ -100,8 +102,8 @@ export function createWorker(deps: WorkerDeps): Worker {
   async function housekeeping(): Promise<void> {
     if (deps.housekeeping !== false && Date.now() - lastPurge > 60_000) {
       lastPurge = Date.now();
-      await purgeExpiredIdempotencyKeys(deps.db, now());
-      await purgeOldRecords(deps.db, now(), deps.config.RETENTION_DAYS);
+      // One replica at a time (advisory lock); batched statements (see delivery.ts).
+      await runHousekeeping(deps.db, now(), deps.config.RETENTION_DAYS);
     }
   }
 
@@ -135,6 +137,7 @@ export function createWorker(deps: WorkerDeps): Worker {
       }
     }
     await housekeeping();
+    deps.onPass?.();
   }
 
   function schedule() {
@@ -168,8 +171,29 @@ const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileUR
 if (isMain) {
   const config = loadConfig();
   const logger = pino({ level: config.LOG_LEVEL, name: 'worker' });
-  const db = createDb(config.DATABASE_URL, { max: 5 });
-  const worker = createWorker({ db, config, logger });
+  const db = createDb(config.DATABASE_URL, {
+    max: 5,
+    statementTimeoutMs: config.DB_STATEMENT_TIMEOUT_MS,
+    idleInTransactionTimeoutMs: config.DB_IDLE_IN_TX_TIMEOUT_MS,
+    onIdleError: (err) => logger.warn({ err }, 'idle Postgres connection lost; the pool replaces it'),
+  });
+  // Liveness for the compose healthcheck: the file's mtime is refreshed after every completed pass, so a worker that
+  // is stuck or cannot reach the DB goes stale (see docker-compose.yml).
+  const heartbeatFile = process.env.WORKER_HEARTBEAT_FILE;
+  const worker = createWorker({
+    db,
+    config,
+    logger,
+    onPass: heartbeatFile
+      ? () => {
+          try {
+            writeFileSync(heartbeatFile, String(Date.now()));
+          } catch (err) {
+            logger.warn({ err }, 'cannot write worker heartbeat');
+          }
+        }
+      : undefined,
+  });
   worker.start();
   logger.info('worker started');
   const shutdown = async () => {

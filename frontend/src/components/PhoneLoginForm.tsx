@@ -3,7 +3,7 @@ import { Alert, Button, PinInput, Stack, Text, TextInput } from '@mantine/core';
 import { useMutation } from '@tanstack/react-query';
 import type { OtpVerifyResponse } from '@hb/shared';
 import { authApi } from '../api/auth';
-import { errorMessage } from '../api/client';
+import { errorMessage, isApiError } from '../api/client';
 import { useAuth } from '../auth/useAuth';
 import { displayPhone, phoneError } from '../lib/phone';
 
@@ -32,6 +32,10 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
       onSuccess?.(session);
     },
   });
+
+  // 429 on verify (too many attempts / new accounts from this address): re-entering the code cannot help until
+  // the wait is over, so the code input is locked and only «Изменить номер» stays available.
+  const verifyLocked = verify.isError && isApiError(verify.error, 'RATE_LIMITED');
 
   if (step === 'phone') {
     return (
@@ -86,12 +90,25 @@ export function PhoneLoginForm({ onSuccess }: { onSuccess?: (session: OtpVerifyR
         onComplete={(value) => verify.mutate(value)}
         aria-label="Код из СМС"
         autoFocus
+        disabled={verifyLocked}
       />
       {verify.isError && <Alert color="red">{errorMessage(verify.error)}</Alert>}
-      <Button onClick={() => verify.mutate(code)} loading={verify.isPending} disabled={code.length < 4}>
+      <Button
+        onClick={() => verify.mutate(code)}
+        loading={verify.isPending}
+        disabled={code.length < 4 || verifyLocked}
+      >
         Войти
       </Button>
-      <Button variant="subtle" onClick={() => setStep('phone')}>
+      <Button
+        variant="subtle"
+        onClick={() => {
+          verify.reset();
+          request.reset();
+          setCode('');
+          setStep('phone');
+        }}
+      >
         Изменить номер
       </Button>
     </Stack>

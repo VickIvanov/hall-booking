@@ -19,6 +19,7 @@ import { getBusiness } from '../../lib/business-guard';
 import { errors } from '../../lib/errors';
 import { assertOwnedId } from '../../lib/owned';
 import { withTx } from '../../lib/tx';
+import { lockHalls } from '../bookings/service';
 import { strandedBookings } from '../bookings/validation';
 import { toHallDto } from './mappers';
 import { assertNoOverlaps, loadWorkingHours, replaceWorkingHours } from './working-hours';
@@ -150,6 +151,9 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => {
       const business = getBusiness(req);
       return withTx(app.db, async (trx): Promise<UpdateHallResponse> => {
+        // The booking writers' per-hall lock: a booking being created now is either committed before this change
+        // (and judged by affected_bookings below) or validated against the new settings after it.
+        await lockHalls(trx, [req.params.id]);
         const current = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         if (req.body.location_id) await assertLocation(trx, business.id, req.body.location_id);
         const changes = Object.fromEntries(Object.entries(req.body).filter(([, v]) => v !== undefined));
@@ -218,7 +222,8 @@ export const hallRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => {
       const business = getBusiness(req);
       return withTx(app.db, async (trx) => {
-        // Row lock serializes concurrent replacements of the same hall's schedule.
+        // Same per-hall lock as booking writers (see PATCH above); the row lock serializes concurrent replacements.
+        await lockHalls(trx, [req.params.id]);
         const hall = await loadHallRow(trx, business.id, req.params.id, { forUpdate: true });
         const intervals = await replaceWorkingHours(trx, hall.id, req.body.intervals);
         return {

@@ -21,6 +21,14 @@ export const OTP_MAX_REQUESTS = 5;
 export const OTP_MAX_REQUESTS_PER_PHONE = 30;
 /** Wrong codes one client (phone + IP) may send per window — locks the guessing address, not the phone. */
 export const OTP_MAX_FAILURES = 10;
+/**
+ * Wrong codes per phone from ALL addresses together per OTP_PHONE_FAILURE_WINDOW_MS. The per-(phone, IP) caps alone
+ * do not bound the total: a distributed guesser (many IPs / IPv6 prefixes) would get 30 codes × 5 attempts per 10 min,
+ * enough to find a 4-digit code within hours. Past this budget no code for the phone is accepted until the window
+ * frees up — a deliberate trade-off: an attacker can delay the owner's login by up to an hour, never take over it.
+ */
+export const OTP_MAX_FAILURES_PER_PHONE = 15;
+export const OTP_PHONE_FAILURE_WINDOW_MS = 60 * 60 * 1000;
 
 /** Window of the per-address sign-up cap. */
 export const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
@@ -114,6 +122,8 @@ export async function verifyOtp(
     ip: string;
     /** New accounts this address may create per hour (default: unlimited). */
     maxSignupsPerHour?: number;
+    /** Called when the per-phone wrong-code budget refuses a verify (alerting / logs). */
+    onPhoneLocked?: (info: { phone: string; failures: number }) => void;
   },
 ): Promise<VerifyResult> {
   const { phone, code, name, now, ip } = input;
@@ -130,6 +140,27 @@ export async function verifyOtp(
       .executeTakeFirstOrThrow();
     if (failures.n >= OTP_MAX_FAILURES && failures.oldest) {
       return { error: tooMany('Слишком много неверных попыток', failures.oldest, now) };
+    }
+    // Serialize verifies of one phone so parallel guesses from many addresses are all counted against the budget.
+    await sql`select pg_advisory_xact_lock(hashtextextended(${`otp|${phone}`}, 0))`.execute(trx);
+    const phoneFailures = await trx
+      .selectFrom('otp_failures')
+      .select((eb) => [eb.fn.countAll<number>().as('n'), eb.fn.min('created_at').as('oldest')])
+      .where('phone', '=', phone)
+      .where('created_at', '>', new Date(now.getTime() - OTP_PHONE_FAILURE_WINDOW_MS))
+      .executeTakeFirstOrThrow();
+    if (phoneFailures.n >= OTP_MAX_FAILURES_PER_PHONE && phoneFailures.oldest) {
+      input.onPhoneLocked?.({ phone, failures: phoneFailures.n });
+      const sec = Math.max(
+        1,
+        Math.ceil((phoneFailures.oldest.getTime() + OTP_PHONE_FAILURE_WINDOW_MS - now.getTime()) / 1000),
+      );
+      return {
+        error: errors.rateLimited(
+          `Слишком много неверных попыток для этого номера. Повторите через ${Math.ceil(sec / 60)} мин`,
+          sec,
+        ),
+      };
     }
     const fail = async () => {
       await trx.insertInto('otp_failures').values({ phone, ip, created_at: now }).execute();

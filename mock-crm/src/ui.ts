@@ -53,6 +53,8 @@ export function renderUi(): string {
       <button class="danger" onclick="resetAll()">Очистить</button>
     </div>
     <div id="config" class="muted"></div>
+    <div class="muted" style="margin:8px 0 4px">Подключения (вебхук принимается, если его подпись проверяется секретом любого из них; кнопки у брони отправляют событие через подключение, от которого она пришла):</div>
+    <table><thead><tr><th>ID подключения</th><th>Секрет</th><th></th></tr></thead><tbody id="links"></tbody></table>
     <div id="stats" class="stats"></div>
   </section>
   <section>
@@ -95,6 +97,9 @@ async function saveConfig() {
   if (s) body.secret = s;
   if (e) body.endpoint_id = e;
   try { await api('/api/config', body); toast('Сохранено'); refresh(); } catch (err) { toast(err.message, 'bad'); }
+}
+async function activate(endpointId) {
+  try { await api('/api/config', { endpoint_id: endpointId }); toast('Активное подключение изменено'); refresh(); } catch (err) { toast(err.message, 'bad'); }
 }
 async function injectFailures() {
   try {
@@ -141,6 +146,10 @@ async function refresh() {
     ' · endpoint: ' + (c.endpoint_id ? '<code>' + esc(c.endpoint_id) + '</code>' : '<span class="bad">не задан</span>') +
     ' · сбоев впереди: <b>' + esc(c.fail_next) + '</b> (HTTP ' + esc(c.fail_status) + ') · задержка: ' + esc(c.delay_ms) + ' мс' +
     ' · API: <code>' + esc(s.target) + '</code>';
+  document.getElementById('links').innerHTML = (c.links || []).map((l) =>
+    '<tr><td><code>' + esc(l.endpoint_id) + '</code></td><td>' + esc(l.secret_preview) + '</td><td>' +
+    (l.active ? '<span class="ok">активное</span>' : '<button onclick="activate(\\'' + esc(l.endpoint_id) + '\\')">Сделать активным</button>') +
+    '</td></tr>').join('') || '<tr><td colspan="3" class="muted">Нет — вставьте секрет и ID подключения выше</td></tr>';
   const st = s.stats;
   document.getElementById('stats').innerHTML =
     '<span>Запросов: <b>' + st.requests + '</b></span><span class="ok">Принято: <b>' + st.accepted + '</b></span>' +

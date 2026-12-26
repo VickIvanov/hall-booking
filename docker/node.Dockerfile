@@ -29,4 +29,10 @@ COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY backend backend
 COPY mock-crm mock-crm
+# Tests are not part of the runtime image.
+RUN rm -rf backend/test mock-crm/test packages/shared/test \
+  && find backend/src mock-crm/src packages/shared/src -name '*.test.ts' -delete \
+  && mkdir -p /shared && chown node:node /shared
 ENV NODE_ENV=production
+# Unprivileged: the processes parse untrusted HTTP input and call tenant-controlled webhook URLs.
+USER node

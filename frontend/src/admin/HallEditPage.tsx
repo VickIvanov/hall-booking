@@ -5,6 +5,7 @@ import {
   Button,
   Grid,
   Group,
+  Modal,
   NumberInput,
   Paper,
   Select,
@@ -44,6 +45,7 @@ import {
 } from './lib/workingHours';
 import { useBid } from './useBid';
 import { ConfirmButton } from './components/ConfirmButton';
+import { countUpcomingBookings, deactivateWarning } from './halls/deactivate';
 
 export function HallEditPage() {
   const bid = useBid();
@@ -101,11 +103,14 @@ function HallForm({
   const [scheduleDirty, setScheduleDirty] = useState(false);
   const saving = m.create.isPending || m.update.isPending || m.putWorkingHours.isPending;
 
-  const submit = form.onSubmit(async (values) => {
-    if (scheduleHasErrors(schedule)) {
-      notifyError('Исправьте ошибки в часах работы');
-      return;
-    }
+  // Deactivation of a hall with upcoming bookings asks first; `null` count = the check failed.
+  const [deactivateCheck, setDeactivateCheck] = useState<{
+    count: number | null;
+    values: HallFormValues;
+  } | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const save = async (values: HallFormValues) => {
     try {
       if (hallId === null) {
         const created = await m.create.mutateAsync({
@@ -125,6 +130,29 @@ function HallForm({
     } catch {
       /* toast shown by the mutation cache */
     }
+  };
+
+  const submit = form.onSubmit(async (values) => {
+    if (scheduleHasErrors(schedule)) {
+      notifyError('Исправьте ошибки в часах работы');
+      return;
+    }
+    if (hallId !== null && initial.is_active && !values.is_active) {
+      setChecking(true);
+      let count: number | null;
+      try {
+        count = await countUpcomingBookings(bid, hallId);
+      } catch {
+        count = null;
+      } finally {
+        setChecking(false);
+      }
+      if (count !== 0) {
+        setDeactivateCheck({ count, values });
+        return;
+      }
+    }
+    await save(values);
   });
 
   const remove = () =>
@@ -142,6 +170,33 @@ function HallForm({
 
   return (
     <form onSubmit={submit} noValidate>
+      <Modal
+        opened={deactivateCheck !== null}
+        onClose={() => setDeactivateCheck(null)}
+        title="Выключить зал?"
+        centered
+      >
+        <Stack>
+          <Text size="sm" data-testid="deactivate-warning">
+            {deactivateWarning(deactivateCheck?.count ?? null)}
+          </Text>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setDeactivateCheck(null)}>
+              Отмена
+            </Button>
+            <Button
+              color="orange"
+              onClick={() => {
+                const values = deactivateCheck!.values;
+                setDeactivateCheck(null);
+                void save(values);
+              }}
+            >
+              Выключить и сохранить
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
       <Group justify="space-between" mb="lg">
         <Group gap="xs">
           <Button
@@ -170,7 +225,7 @@ function HallForm({
               Удалить
             </ConfirmButton>
           )}
-          <Button type="submit" loading={saving}>
+          <Button type="submit" loading={saving || checking}>
             {hallId ? 'Сохранить' : 'Создать зал'}
           </Button>
         </Group>

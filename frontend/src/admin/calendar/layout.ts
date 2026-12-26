@@ -204,9 +204,12 @@ export function layoutBookings(
   return result;
 }
 
+/** The server rejects bookings longer than a day (422 «Бронирование не может быть длиннее суток»). */
+export const MAX_BOOKING_MINUTES = 24 * 60;
+
 /**
  * Valid durations (minutes) for a booking starting at `start`: from min_duration in slot_step increments, not
- * past the end of the open interval containing the start and not into the next busy range.
+ * past the end of the open interval containing the start, not into the next busy range and at most a day.
  */
 export function durationOptions(
   hall: Pick<HallDto, 'min_duration_min' | 'slot_step_min'>,
@@ -222,7 +225,7 @@ export function durationOptions(
   const step = hall.slot_step_min;
   const first = Math.ceil(hall.min_duration_min / step) * step;
   const out: number[] = [];
-  for (let d = first; start + d <= limit; d += step) out.push(d);
+  for (let d = first; start + d <= limit && d <= MAX_BOOKING_MINUTES; d += step) out.push(d);
   return out;
 }
 

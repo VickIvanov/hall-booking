@@ -51,8 +51,12 @@ describe('CalendarPage', () => {
 
     const colA = screen.getByTestId(`hall-col-${HALL_A}`);
     const colB = screen.getByTestId(`hall-col-${HALL_B}`);
-    // 09:00–23:00 in 30-min rows = 28 rows; 4 are busy (10:00–12:00)
-    expect(within(colA).getAllByRole('button', { name: /Забронировать/ })).toHaveLength(24);
+    // 09:00–23:00 in 30-min rows = 28 rows; 4 are busy (10:00–12:00); 09:30 (30 min before the booking) and
+    // 22:30 (30 min before closing) cannot start a 1-hour booking → end-only, not clickable.
+    expect(within(colA).getAllByRole('button', { name: /Забронировать/ })).toHaveLength(22);
+    expect(within(colA).queryByRole('button', { name: 'Забронировать Большой зал в 09:30' })).toBeNull();
+    expect(within(colA).queryByRole('button', { name: 'Забронировать Большой зал в 22:30' })).toBeNull();
+    expect(colA.querySelectorAll('[data-state="end-only"]')).toHaveLength(2);
     expect(within(colB).queryAllByRole('button', { name: /Забронировать/ })).toHaveLength(0);
     expect(colA.querySelectorAll('[data-state="busy"]')).toHaveLength(4);
 
@@ -150,7 +154,10 @@ describe('CalendarPage', () => {
     await user.click(await screen.findByRole('button', { name: /Мария, 10:00–12:00/ }));
     const drawer = await screen.findByRole('dialog');
     expect(within(drawer).getByText('Ожидает подтверждения')).toBeInTheDocument();
-    expect(within(drawer).getByText('+79991234567')).toBeInTheDocument();
+    // Same display format as the rest of the UI; the tel: link keeps E.164.
+    const phone = within(drawer).getByTestId('drawer-phone');
+    expect(phone).toHaveTextContent('+7 999 123-45-67');
+    expect(phone).toHaveAttribute('href', 'tel:+79991234567');
 
     // Nothing was paid yet → «Возврат» is disabled and clicking it sends nothing.
     const refund = within(drawer).getByRole('radio', { name: 'Возврат' });
@@ -280,5 +287,50 @@ describe('CalendarPage', () => {
     setup([], {}, `&halls=${HALL_B}`);
     expect(await screen.findByTestId(`hall-col-${HALL_B}`)).toBeInTheDocument();
     expect(screen.queryByTestId(`hall-col-${HALL_A}`)).not.toBeInTheDocument();
+  });
+
+  it('an inactive hall with bookings keeps the hall filter and is marked «неактивен» in its column', async () => {
+    const inactive = hall({ is_active: false });
+    const halls = [inactive, hall({ id: HALL_B, name: 'Малый зал' })];
+    setup([booking({ client_name: 'Остался' })], {
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: halls }),
+    });
+    const user = userEvent.setup();
+    const colA = await screen.findByTestId(`hall-col-${HALL_A}`);
+    expect(await screen.findByRole('button', { name: /Остался, 10:00–12:00/ })).toBeInTheDocument();
+    expect(within(screen.getByTestId('day-grid')).getByTestId('hall-inactive')).toHaveTextContent(
+      'неактивен',
+    );
+    expect(within(colA).queryAllByRole('button', { name: /Забронировать/ })).toHaveLength(0);
+    // Only one hall is active, yet two columns are shown, so the filter stays.
+    await user.click(screen.getByRole('textbox', { name: 'Залы' }));
+    expect(await screen.findByRole('option', { name: 'Большой зал (неактивен)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Малый зал' })).toBeInTheDocument();
+  });
+
+  it('move to a hall where the time is taken names the conflicting booking; fields stack on phones', async () => {
+    const b = booking({ client_name: 'Вера' });
+    const other = booking({
+      client_name: 'Чужая',
+      hall_id: HALL_B,
+      starts_at: '2030-01-07T07:00:00Z',
+      ends_at: '2030-01-07T08:00:00Z',
+    }); // 10:00–11:00 in Малый зал
+    setup([b, other], {
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall(), hall({ id: HALL_B, name: 'Малый зал' })] }),
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Вера, 10:00–12:00/ }));
+    const drawer = await screen.findByRole('dialog');
+    await user.click(within(drawer).getByRole('button', { name: 'Перенести' }));
+    await user.click(within(drawer).getByRole('textbox', { name: 'Зал' }));
+    await user.click(await screen.findByRole('option', { name: 'Малый зал' }));
+    expect(await within(drawer).findByTestId('slot-problem')).toHaveTextContent(
+      'Это время занято бронированием 10:00–11:00',
+    );
+    expect(within(drawer).getByRole('textbox', { name: 'Начало' })).toHaveValue('10:00 — занято');
+    // Начало / Длительность are a 1-column grid on phones (2 columns from xs up), so the option text is not clipped.
+    const fields = within(drawer).getByTestId('slot-time-fields');
+    expect(fields.className).toMatch(/SimpleGrid/);
   });
 });

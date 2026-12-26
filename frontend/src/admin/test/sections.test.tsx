@@ -383,6 +383,48 @@ describe('IntegrationsPage', () => {
     );
   });
 
+  it('deliveries log: 401 shown once with a secret hint; after «Повторить» the 0 attempts are explained', async () => {
+    const failed = {
+      id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      endpoint_id: EP,
+      endpoint_name: 'amoCRM',
+      event_id: '99999999-9999-4999-8999-999999999999',
+      event_type: 'booking.created',
+      booking_id: 'dddddddd-dddd-4ddd-8ddd-000000000001',
+      status: 'failed',
+      attempts: 1,
+      next_attempt_at: '2029-01-01T00:01:00Z',
+      last_attempt_at: '2029-01-01T00:00:00Z',
+      last_status_code: 401,
+      last_error: 'HTTP 401',
+      delivered_at: null,
+      created_at: '2029-01-01T00:00:00Z',
+    };
+    const requeued = { ...failed, status: 'pending', attempts: 0, last_error: null };
+    let current: object = failed;
+    mockApi({
+      [`GET ${apiPaths.business(BID)}`]: () => ok(business()),
+      [`GET ${apiPaths.endpoints(BID)}`]: () => ok({ items: [endpoint] }),
+      [`GET ${apiPaths.deliveries(BID)}`]: () => ok({ items: [current] }),
+      [`POST ${apiPaths.deliveryRetry(BID, failed.id)}`]: () => {
+        current = requeued;
+        return ok(requeued);
+      },
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/:bid/integrations', <IntegrationsPage />, `/admin/${BID}/integrations?tab=deliveries`);
+    const response = await screen.findByTestId('delivery-response');
+    expect(within(response).getAllByText(/HTTP 401/)).toHaveLength(1);
+    expect(within(response).getByTestId('delivery-hint')).toHaveTextContent(/Подпись отклонена.*секрет/);
+    expect(screen.getByTestId('delivery-attempts')).toHaveTextContent('1');
+
+    await user.click(screen.getByRole('button', { name: 'Повторить' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('delivery-attempts')).toHaveTextContent('0 после ручного повтора'),
+    );
+    expect(screen.getByTestId('delivery-response')).toHaveTextContent('до повтора: HTTP 401');
+  });
+
   it('on phones the deliveries log is a list of cards with status, error and «Повторить» visible', async () => {
     const delivery = {
       id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
@@ -558,6 +600,25 @@ describe('AnalyticsPage', () => {
     expect(screen.getByTestId('kpi-Средний чек')).toHaveTextContent(/2\s500/);
     expect(screen.getByLabelText('Загрузка Большой зал')).toBeInTheDocument();
     expect(screen.getAllByTestId('day-bar').length).toBeGreaterThanOrEqual(2);
+
+    // Day charts are readable without hover: a scale, value labels, and a tap shows the day's numbers.
+    const [revenueAxis, utilAxis] = screen.getAllByTestId('day-bars-axis');
+    expect(revenueAxis).toHaveTextContent(/6\s000/);
+    expect(utilAxis).toHaveTextContent('100%');
+    expect(utilAxis).toHaveTextContent('0%');
+    const values = screen.getAllByTestId('day-bar-value').map((v) => v.textContent?.replace(/\s/g, ' '));
+    expect(values).toEqual(
+      expect.arrayContaining([expect.stringMatching(/6 000/), expect.stringMatching(/4 000/)]),
+    );
+    const revenueBars = screen.getAllByTestId('day-bar').slice(0, 2);
+    expect(revenueBars[1]).toHaveAttribute('tabindex', '0');
+    expect(revenueBars[1]).toHaveAccessibleName(/4\s000.*бронирований: 0/);
+    await user.click(revenueBars[1]!);
+    expect(screen.getAllByTestId('day-bar-details')[0]).toHaveTextContent(
+      /2 января: 4\s000.*бронирований: 0/,
+    );
+    expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+
     const first = api.callsTo('GET', apiPaths.analytics(BID))[0]!;
     await user.click(screen.getByRole('button', { name: '7 дней' }));
     await waitFor(() => expect(api.callsTo('GET', apiPaths.analytics(BID)).length).toBe(2));

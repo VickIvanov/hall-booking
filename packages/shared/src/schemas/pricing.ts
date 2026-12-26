@@ -168,6 +168,11 @@ export const PriceBreakdown = z.object({
       percent: Percent.nullable(),
       /** Discount amount actually applied in kopecks (never makes total negative). */
       amount: Money,
+      /**
+       * Fixed-amount promo only: the code's face value in kopecks (amount may be less — capped by the price). A move
+       * or extension re-applies the face value to the new price. Absent in percent promos and older breakdowns.
+       */
+      face_amount: Money.optional(),
     })
     .nullable(),
   total: Money,

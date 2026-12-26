@@ -47,12 +47,15 @@ export function slugCandidate(base: string, n: number): string {
  * and retry on SLUG_TAKEN if a concurrent request grabbed the same value in between.
  */
 export async function findFreeSlug(db: DbOrTrx, base: string): Promise<string> {
+  const prefix = `${base.slice(0, MAX_LEN - 4)}%`; // slugs never contain LIKE wildcards
+  // Old slugs of renamed businesses are reserved too (their public links still point there).
   const taken = new Set(
     (
       await db
         .selectFrom('businesses')
         .select('slug')
-        .where('slug', 'like', `${base.slice(0, MAX_LEN - 4)}%`) // slugs never contain LIKE wildcards
+        .where('slug', 'like', prefix)
+        .unionAll(db.selectFrom('business_slug_history').select('slug').where('slug', 'like', prefix))
         .execute()
     ).map((r) => r.slug),
   );

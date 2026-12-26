@@ -77,6 +77,12 @@ export const externalRoutes: FastifyPluginAsyncZod = async (app) => {
         security,
         summary:
           'Список бронирований (пересекающих [from, to)); синхронизация: updated_since, затем cursor = next_cursor',
+        description:
+          'Лента изменений (cursor) отдаёт только записи транзакций, завершённых раньше самой старой ещё открытой ' +
+          'транзакции в кластере БД: так поздно закоммиченная запись никогда не окажется позади выданного курсора. ' +
+          'Поэтому лента может отставать на время самой долгой транзакции (ограничено таймаутами сессий БД, ' +
+          'текущее отставание — change_feed_lag_sec в GET /api/health). Пустая страница с прежним next_cursor — ' +
+          'повторите запрос позже.',
         querystring: ExternalBookingListQuery,
         response: { 200: ExternalBookingListResponse },
       },

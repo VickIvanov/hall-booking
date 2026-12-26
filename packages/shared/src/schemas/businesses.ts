@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { IsoDateTime, Uuid } from './common';
 import { MemberRole } from './auth';
+import { AffectedBooking } from './halls';
 
 /** Lowercase latin slug used in the public link /b/<slug>. 3..63 chars. */
 export const Slug = z
@@ -64,9 +65,22 @@ export const UpdateBusinessBody = z
     slug: Slug,
     timezone: TimeZone,
     cancel_policy_hours: z.number().int().min(0).max(720),
+    /**
+     * Required to change the timezone while future bookings exist: their instants stay, so their local time (working
+     * hours, tariffs, calendar position) shifts. Without it such a change → 409 TIMEZONE_HAS_BOOKINGS.
+     */
+    confirm_timezone_change: z.boolean(),
   })
   .partial();
 export type UpdateBusinessBody = z.input<typeof UpdateBusinessBody>;
+/**
+ * PATCH /api/v1/businesses/:bid → BusinessDto (+ affected_bookings after a confirmed timezone change: future bookings
+ * that no longer fit their hall in the new local time — move or cancel them).
+ */
+export const UpdateBusinessResponse = BusinessDto.extend({
+  affected_bookings: z.array(AffectedBooking).optional(),
+});
+export type UpdateBusinessResponse = z.infer<typeof UpdateBusinessResponse>;
 
 // ── Locations: /api/v1/businesses/:bid/locations[/:id]
 export const LocationDto = z.object({

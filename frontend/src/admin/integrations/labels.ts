@@ -1,4 +1,4 @@
-import type { DeliveryStatus, WebhookEventType } from '@hb/shared';
+import type { DeliveryStatus, WebhookDeliveryDto, WebhookEventType } from '@hb/shared';
 import { HttpUrl, WEBHOOK_EVENT_TYPES } from '@hb/shared';
 
 export const EVENT_LABEL: Record<WebhookEventType, string> = {
@@ -29,6 +29,50 @@ export const DELIVERY_STATUS: Record<DeliveryStatus, { label: string; color: str
   delivered: { label: 'Доставлено', color: 'teal' },
   dead: { label: 'Не доставлено', color: 'red' },
 };
+
+export interface DeliveryResponseView {
+  /** True when the row was manually re-queued: the attempt counter restarted, the response is from before it. */
+  afterManualRetry: boolean;
+  /** «Попыток» cell: «0 после ручного повтора» instead of a bare 0 that looks like the history was erased. */
+  attemptsLabel: string;
+  /** «HTTP 401» once (null when there was no HTTP response), prefixed with «до повтора:» after a manual retry. */
+  statusText: string | null;
+  /** The error text when it says more than the status code (never «HTTP 401» twice). */
+  error: string | null;
+  /** What a typical failure means and where to fix it (401/403 → the signature/secret). */
+  hint: string | null;
+}
+
+const RESPONSE_HINTS: Record<number, string> = {
+  401: 'Подпись отклонена — проверьте, что секрет во внешней системе совпадает с секретом этого подключения',
+  403: 'Подпись отклонена — проверьте, что секрет во внешней системе совпадает с секретом этого подключения',
+  404: 'Адрес не найден — проверьте URL подключения',
+  410: 'Внешняя система отключила этот адрес — проверьте URL подключения',
+  413: 'Внешняя система не принимает такой размер запроса',
+  429: 'Внешняя система ограничивает частоту запросов — доставка будет повторена позже',
+};
+
+/** How the deliveries log shows the last response of a delivery. */
+export function deliveryResponseView(
+  d: Pick<WebhookDeliveryDto, 'status' | 'attempts' | 'last_attempt_at' | 'last_status_code' | 'last_error'>,
+): DeliveryResponseView {
+  const afterManualRetry = d.status === 'pending' && d.attempts === 0 && d.last_attempt_at !== null;
+  const code = d.last_status_code;
+  const codeText = code !== null ? `HTTP ${code}` : null;
+  const error = d.last_error && d.last_error.trim() !== codeText ? d.last_error : null;
+  const failed = code !== null && (code < 200 || code >= 300);
+  return {
+    afterManualRetry,
+    attemptsLabel: afterManualRetry ? '0 после ручного повтора' : String(d.attempts),
+    statusText: codeText && afterManualRetry ? `до повтора: ${codeText}` : codeText,
+    error,
+    hint:
+      failed && d.status !== 'delivered'
+        ? (RESPONSE_HINTS[code] ??
+          (code >= 500 ? 'Ошибка на стороне внешней системы — доставка повторяется автоматически' : null))
+        : null,
+  };
+}
 
 export interface EndpointForm {
   name: string;

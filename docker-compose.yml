@@ -3,7 +3,9 @@ name: hall-booking
 x-node-env: &node-env
   NODE_ENV: production
   LOG_LEVEL: info
-  DATABASE_URL: postgres://hb:hb@postgres:5432/hb
+  # Password: POSTGRES_PASSWORD from the environment or .env (see .env.example); the demo default only works because
+  # Postgres is published on loopback alone (below). URL-safe characters only.
+  DATABASE_URL: postgres://hb:${POSTGRES_PASSWORD:-hb}@postgres:5432/hb
   OTP_TEST_CODE: '0000'
   PUBLIC_WEB_URL: http://localhost:8080
   PUBLIC_API_URL: http://localhost:8080
@@ -18,12 +20,15 @@ x-node-env: &node-env
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: hb
-      POSTGRES_PASSWORD: hb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hb}
       POSTGRES_DB: hb
+    # Loopback only (host tools, `npm run migrate/seed` from the host): never on the LAN — the DB holds every
+    # tenant's data and webhook secrets.
     ports:
-      - '5433:5432'
+      - '127.0.0.1:5433:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -32,10 +37,22 @@ services:
       timeout: 3s
       retries: 30
 
+  # The node services run as the unprivileged `node` user; the shared volume may still be root-owned from an older
+  # image (the seed writes /shared/mock-crm.json, mode 600) — hand it over once before they start.
+  shared-perms:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+    user: root
+    command: ['sh', '-c', 'chown -R node:node /shared && chmod 700 /shared']
+    volumes:
+      - mockcrm-shared:/shared
+
   backend:
     build:
       context: .
       dockerfile: docker/node.Dockerfile
+    restart: unless-stopped
     environment:
       <<: *node-env
       PORT: '3000'
@@ -50,6 +67,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      shared-perms:
+        condition: service_completed_successfully
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
       interval: 3s
@@ -60,17 +79,33 @@ services:
     build:
       context: .
       dockerfile: docker/node.Dockerfile
+    restart: unless-stopped
     environment:
       <<: *node-env
+      WORKER_HEARTBEAT_FILE: /tmp/hb-worker-heartbeat
     command: ['npm', 'run', 'start:worker', '-w', '@hb/backend']
     depends_on:
       backend:
         condition: service_healthy
+    # Liveness: the worker refreshes the heartbeat after every completed pass (~1 s); stale for 30 s = stuck or no DB.
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "process.exit(Date.now() - require('fs').statSync('/tmp/hb-worker-heartbeat').mtimeMs < 30000 ? 0 : 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   mock-crm:
     build:
       context: .
       dockerfile: docker/node.Dockerfile
+    restart: unless-stopped
     environment:
       <<: *node-env
       MOCK_CRM_PORT: '4000'
@@ -90,11 +125,33 @@ services:
     build:
       context: .
       dockerfile: docker/web.Dockerfile
+    restart: unless-stopped
     ports:
       - '8080:80'
     depends_on:
       backend:
         condition: service_healthy
+
+  # Throwaway Postgres for the backend test suite (`docker compose --profile test up -d --wait postgres-test`; the
+  # suite starts it itself when nothing listens on its port). Separate from the demo cluster: test transactions never
+  # hold back the demo's change feed, and test databases never land in the demo volume. Data lives in tmpfs.
+  postgres-test:
+    image: postgres:16-alpine
+    profiles: ['test']
+    environment:
+      POSTGRES_USER: hb
+      POSTGRES_PASSWORD: hb
+      POSTGRES_DB: hb
+    command: ['postgres', '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off']
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - '127.0.0.1:5434:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U hb -d hb']
+      interval: 1s
+      timeout: 3s
+      retries: 30
 
 volumes:
   pgdata:

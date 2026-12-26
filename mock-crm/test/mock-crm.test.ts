@@ -282,12 +282,126 @@ describe('mock CRM access control and configuration source', () => {
     expect((await crm.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
   });
 
-  it('picks up the secret / endpoint id from the link source on every request', async () => {
+  it('picks up the seeded secret / endpoint id from the link source (start and on change)', async () => {
     let link: { secret?: string; endpoint_id?: string } | null = null;
     const crm = await build({ config: { secret: null, endpoint_id: null }, linkSource: async () => link });
     expect((await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000b1')))).statusCode).toBe(401);
     link = { secret: SECRET, endpoint_id: ENDPOINT };
     expect((await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000b2')))).statusCode).toBe(200);
     expect(crm.state.config.endpoint_id).toBe(ENDPOINT);
+  });
+});
+
+describe('mock CRM serves several hall-booking endpoints (seeded demo + a newly registered business)', () => {
+  const NEW_SECRET = 'whsec_new_business_secret_1';
+  const NEW_ENDPOINT = 'e31c44cb-0000-4000-8000-000000000001';
+  const seed = { secret: SECRET, endpoint_id: ENDPOINT };
+
+  it('a link saved via POST /api/config survives later requests: the seed file never overwrites it', async () => {
+    const crm = await build({ config: { secret: null, endpoint_id: null }, linkSource: async () => seed });
+    const saved = await crm.inject({
+      method: 'POST',
+      url: '/api/config',
+      payload: { secret: NEW_SECRET, endpoint_id: NEW_ENDPOINT },
+    });
+    expect(saved.json()).toMatchObject({ endpoint_id: NEW_ENDPOINT, secret_preview: 'whsec_new_…' });
+    // The very next requests (the seed source is polled on each) must keep the saved link active.
+    const cfg = (await crm.inject({ method: 'GET', url: '/api/config' })).json();
+    expect(cfg).toMatchObject({ endpoint_id: NEW_ENDPOINT, secret_preview: 'whsec_new_…' });
+    expect(cfg.links).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ endpoint_id: ENDPOINT, active: false }),
+        expect.objectContaining({ endpoint_id: NEW_ENDPOINT, active: true }),
+      ]),
+    );
+    // Webhooks of BOTH businesses verify: the new one with its secret, the demo one with the seeded secret.
+    const fromNew = await crm.inject(
+      signed(payload('a0000000-0000-4000-8000-0000000000c1'), { secret: NEW_SECRET }),
+    );
+    expect(fromNew.statusCode).toBe(200);
+    const fromDemo = await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000c2')));
+    expect(fromDemo.statusCode).toBe(200);
+    const forged = await crm.inject(
+      signed(payload('a0000000-0000-4000-8000-0000000000c3'), { secret: 'whsec_somebody_else_9' }),
+    );
+    expect(forged.statusCode).toBe(401);
+    expect(crm.state.stats).toMatchObject({ accepted: 2, rejected_signature: 1 });
+    expect(crm.state.events.get('a0000000-0000-4000-8000-0000000000c1')!.endpoint_id).toBe(NEW_ENDPOINT);
+  });
+
+  it('a changed seed (re-seed / rotated demo secret) is added but does not take over a user-chosen link', async () => {
+    let link = seed;
+    const crm = await build({ config: { secret: null, endpoint_id: null }, linkSource: async () => link });
+    expect(crm.state.config.endpoint_id).toBe(ENDPOINT); // applied at startup
+    await crm.inject({
+      method: 'POST',
+      url: '/api/config',
+      payload: { secret: NEW_SECRET, endpoint_id: NEW_ENDPOINT },
+    });
+    link = { secret: 'whsec_rotated_demo_secret', endpoint_id: ENDPOINT };
+    await crm.inject({ method: 'GET', url: '/api/config' });
+    expect(crm.state.config).toMatchObject({ endpoint_id: NEW_ENDPOINT, secret: NEW_SECRET });
+    expect(crm.state.links.get(ENDPOINT)).toBe('whsec_rotated_demo_secret');
+    // Switching back to a known link by id alone takes its stored secret.
+    await crm.inject({ method: 'POST', url: '/api/config', payload: { endpoint_id: ENDPOINT } });
+    expect(crm.state.config).toMatchObject({ endpoint_id: ENDPOINT, secret: 'whsec_rotated_demo_secret' });
+  });
+
+  it('inbound events go through the link that delivered the booking (or an explicit endpoint_id)', async () => {
+    const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: init?.headers as Record<string, string>,
+        body: String(init?.body),
+      });
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    const crm = await build({
+      fetch: fakeFetch,
+      config: { secret: null, endpoint_id: null },
+      linkSource: async () => seed,
+    });
+    await crm.inject({
+      method: 'POST',
+      url: '/api/config',
+      payload: { secret: NEW_SECRET, endpoint_id: NEW_ENDPOINT },
+    });
+    // The booking arrived from the demo endpoint although another link is active.
+    expect((await crm.inject(signed(payload('a0000000-0000-4000-8000-0000000000d1')))).statusCode).toBe(200);
+    const { verifySignature } = await import('@hb/shared/webhook-signature');
+    const sent = await crm.inject({
+      method: 'POST',
+      url: '/api/send-inbound',
+      payload: { type: 'booking.cancelled', booking_id: BOOKING },
+    });
+    expect(sent.json()).toMatchObject({ endpoint_id: ENDPOINT });
+    expect(calls[0]!.url).toBe(`http://api.test/api/v1/integrations/inbound/${ENDPOINT}`);
+    const check = (secret: string, c: (typeof calls)[number]) =>
+      verifySignature({
+        secret,
+        rawBody: c.body,
+        timestamp: c.headers['X-Webhook-Timestamp'],
+        signature: c.headers['X-Webhook-Signature'],
+      });
+    expect(check(SECRET, calls[0]!)).toEqual({ ok: true });
+    const explicit = await crm.inject({
+      method: 'POST',
+      url: '/api/send-inbound',
+      payload: { type: 'booking.cancelled', booking_id: BOOKING, endpoint_id: NEW_ENDPOINT },
+    });
+    expect(explicit.json()).toMatchObject({ endpoint_id: NEW_ENDPOINT });
+    expect(check(NEW_SECRET, calls[1]!)).toEqual({ ok: true });
+    const unknown = await crm.inject({
+      method: 'POST',
+      url: '/api/send-inbound',
+      payload: {
+        type: 'booking.cancelled',
+        booking_id: BOOKING,
+        endpoint_id: '00000000-0000-4000-8000-000000000999',
+      },
+    });
+    expect(unknown.statusCode).toBe(409);
+    expect(unknown.json().error.code).toBe('UNKNOWN_LINK');
   });
 });

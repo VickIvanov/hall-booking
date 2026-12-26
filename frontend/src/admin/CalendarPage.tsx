@@ -82,13 +82,20 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
   }, [selection, bookings.data]);
 
   const allHalls = useMemo(() => halls.data ?? [], [halls.data]);
-  const visibleHalls = useMemo(
-    () => visibleHallsFor(allHalls, filter, new Set((bookings.data ?? []).map((b) => b.hall_id))),
-    [allHalls, bookings.data, filter],
+  const hallsWithBookings = useMemo(
+    () => new Set((bookings.data ?? []).map((b) => b.hall_id)),
+    [bookings.data],
   );
-  const hallChoices = allHalls
-    .filter((h) => h.is_active && (!filter.locationId || h.location_id === filter.locationId))
-    .map((h) => ({ value: h.id, label: h.name }));
+  const visibleHalls = useMemo(
+    () => visibleHallsFor(allHalls, filter, hallsWithBookings),
+    [allHalls, hallsWithBookings, filter],
+  );
+  // Every hall that can appear as a column (inactive ones too while they still have bookings that day).
+  const hallChoices = visibleHallsFor(allHalls, { ...filter, hallIds: [] }, hallsWithBookings).map((h) => ({
+    value: h.id,
+    label: h.is_active ? h.name : `${h.name} (неактивен)`,
+  }));
+  const filterableHalls = allHalls.filter((h) => h.is_active || hallsWithBookings.has(h.id));
   const activeHalls = allHalls.filter((h) => h.is_active);
   const isToday = date === todayIn(tz);
   const dayBookings = (bookings.data ?? []).filter((b) => b.status !== 'cancelled');
@@ -155,7 +162,7 @@ function CalendarView({ bid, tz }: { bid: string; tz: string }) {
               w={{ base: '100%', xs: 200 }}
             />
           )}
-          {activeHalls.length > 1 && (
+          {filterableHalls.length > 1 && (
             <MultiSelect
               aria-label="Залы"
               placeholder={filter.hallIds.length ? undefined : 'Все залы'}

@@ -30,6 +30,7 @@ import { formatDuration, isoToLocalMinutes, localMinutesToIso } from './layout';
 import { SlotPicker } from './SlotPicker';
 import { useSlotOptions, type SlotValue } from './slotOptions';
 import { phoneError } from '../lib/phone';
+import { formatPhone } from '../../lib/phone';
 
 type Mode = 'view' | 'move' | 'edit';
 
@@ -175,8 +176,8 @@ function BookingDetails({
         <Text size="xl" fw={700}>
           {booking.client_name}
         </Text>
-        <Anchor href={`tel:${booking.client_phone}`} size="sm">
-          {booking.client_phone}
+        <Anchor href={`tel:${booking.client_phone}`} size="sm" data-testid="drawer-phone">
+          {formatPhone(booking.client_phone)}
         </Anchor>
       </Stack>
 

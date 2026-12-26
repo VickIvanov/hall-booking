@@ -49,7 +49,7 @@ export interface SlotCheck {
    * in the past while being extended, shortened or moved to another hall, as long as it still ends in the future:
    * only time it newly occupies must lie ahead.
    */
-  current?: { start: Date; end: Date };
+  current?: { start: Date; end: Date; hallId: string };
 }
 
 /** Returns the first violated rule as an AppError, or null when the slot is acceptable. */
@@ -99,8 +99,11 @@ export function slotViolation({
   if (!open) {
     return errors.unprocessable('OUTSIDE_WORKING_HOURS', 'Зал в это время не работает');
   }
-  // An unchanged start keeps its place even if the grid changed since (step / hours edited): only the end moves.
-  if (current !== undefined && current.start.getTime() === start.getTime()) return null;
+  // An unchanged start in the same hall keeps its place even if the grid changed since (step / hours edited): only
+  // the end moves. A move to another hall must fit that hall's grid like a new booking.
+  if (current !== undefined && current.hallId === hall.id && current.start.getTime() === start.getTime()) {
+    return null;
+  }
   // Same grid as availability: per local date, from the opening of the day's interval containing the start.
   const offset = minutesBetween(slotGridOrigin(hours, start, timezone) ?? open.start, start);
   if (!Number.isInteger(offset) || offset % hall.slot_step_min !== 0) {
@@ -150,7 +153,7 @@ export async function strandedBookings(
       end: b.ends_at,
       // Judged at its own start: being in the future is not what changed.
       now: b.starts_at < now ? now : b.starts_at,
-      current: { start: b.starts_at, end: b.ends_at },
+      current: { start: b.starts_at, end: b.ends_at, hallId: b.hall_id },
     });
     if (violation) out.push({ booking: b, violation });
   }

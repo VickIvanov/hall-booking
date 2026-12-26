@@ -1,5 +1,5 @@
 import { useMemo, type KeyboardEvent } from 'react';
-import { Group, Text, Tooltip } from '@mantine/core';
+import { Badge, Group, Text, Tooltip } from '@mantine/core';
 import { IconCash, IconPlugConnected, IconRepeat, IconWorld } from '@tabler/icons-react';
 import { minutesToHm, type BookingDto, type HallDto } from '@hb/shared';
 import { formatRub, formatTime } from '../../lib/format';
@@ -8,10 +8,14 @@ import {
   buildRows,
   cellState,
   dayWindow,
+  durationOptions,
+  formatDuration,
   gridStep,
   isoToLocalMinutes,
   layoutBookings,
+  openRangesAcrossMidnight,
   openRangesFor,
+  startOptions,
   type MinuteRange,
 } from './layout';
 import classes from './calendar.module.css';
@@ -58,10 +62,18 @@ export function DayGrid({
       const list = byHall.get(hall.id) ?? [];
       const active = list.filter((b) => b.status !== 'cancelled');
       const cancelled = list.filter((b) => b.status === 'cancelled');
+      const busy = ranges(active);
+      // Same rule as the create form and the client grid: a booking can start only on the hall's grid and only
+      // where at least min_duration of contiguous free open time follows (possibly past midnight).
+      const openAcross = openRangesAcrossMidnight(hall, date);
+      const starts = startOptions(openAcross, hall.slot_step_min).filter(
+        (s) => s < 1440 && durationOptions(hall, s, openAcross, busy).length > 0,
+      );
       return {
         hall,
         open: openRangesFor(hall, date),
-        busy: ranges(active),
+        busy,
+        starts,
         // Active bookings get the full width; cancelled ones never take a lane from them (they are strips).
         blocks: layoutBookings(active, date, tz, window, pxPerMin),
         cancelledBlocks: layoutBookings(cancelled, date, tz, window, pxPerMin),
@@ -86,9 +98,24 @@ export function DayGrid({
         <div className={classes.corner} />
         {model.columns.map(({ hall, open }) => (
           <div key={hall.id} className={classes.hallHeader}>
-            <Text size="sm" fw={600} truncate title={hall.name}>
-              {hall.name}
-            </Text>
+            <Group gap={4} wrap="nowrap">
+              <Text size="sm" fw={600} truncate title={hall.name}>
+                {hall.name}
+              </Text>
+              {!hall.is_active && (
+                <Tooltip label="Зал выключен: клиенты его не видят, новые бронирования недоступны">
+                  <Badge
+                    size="xs"
+                    color="gray"
+                    variant="light"
+                    style={{ flexShrink: 0 }}
+                    data-testid="hall-inactive"
+                  >
+                    неактивен
+                  </Badge>
+                </Tooltip>
+              )}
+            </Group>
             <Text size="xs" c="dimmed" truncate>
               {open.length === 0
                 ? 'Закрыт'
@@ -110,7 +137,7 @@ export function DayGrid({
           </span>
         </div>
 
-        {model.columns.map(({ hall, open, busy, blocks, cancelledBlocks }) => (
+        {model.columns.map(({ hall, open, busy, starts, blocks, cancelledBlocks }) => (
           <div
             key={hall.id}
             className={classes.column}
@@ -119,10 +146,15 @@ export function DayGrid({
           >
             {model.rows.map((m, i) => {
               const state = cellState(m, step, open, busy, nowMin);
-              const isFree = state === 'free' && hall.is_active;
+              // First valid start inside this cell (the grid step may be finer or coarser than the hall's).
+              const start =
+                state === 'free' && hall.is_active ? starts.find((s) => s >= m && s < m + step) : undefined;
+              const isFree = start !== undefined;
+              // Free but no booking of minimum length fits from here (before a break, closing or next booking).
+              const endOnly = state === 'free' && hall.is_active && !isFree;
               const cls = [
                 classes.cell,
-                classes[state === 'free' && !hall.is_active ? 'closed' : state],
+                endOnly ? classes.endOnly : classes[state === 'free' && !hall.is_active ? 'closed' : state],
                 m % 60 === 0 && i > 0 ? classes.cellHour : '',
               ]
                 .filter(Boolean)
@@ -132,23 +164,28 @@ export function DayGrid({
                   key={m}
                   className={cls}
                   style={{ top: i * ROW_HEIGHT, height: ROW_HEIGHT }}
-                  data-state={isFree ? 'free' : state}
+                  data-state={isFree ? 'free' : endOnly ? 'end-only' : state}
+                  title={
+                    endOnly
+                      ? `Только окончание: отсюда не помещается бронирование от ${formatDuration(hall.min_duration_min)}`
+                      : undefined
+                  }
                   {...(isFree
                     ? {
                         role: 'button',
                         tabIndex: 0,
-                        'aria-label': `Забронировать ${hall.name} в ${minutesToHm(m)}`,
-                        onClick: () => onCreate(hall.id, m),
+                        'aria-label': `Забронировать ${hall.name} в ${minutesToHm(start)}`,
+                        onClick: () => onCreate(hall.id, start),
                         onKeyDown: (e: KeyboardEvent) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
-                            onCreate(hall.id, m);
+                            onCreate(hall.id, start);
                           }
                         },
                       }
                     : {})}
                 >
-                  {isFree ? `+ ${minutesToHm(m)}` : ''}
+                  {isFree ? `+ ${minutesToHm(start)}` : ''}
                 </div>
               );
             })}

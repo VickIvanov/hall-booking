@@ -11,7 +11,7 @@ import { LoginPage } from '../LoginPage';
 import { WorkingHoursEditor } from '../halls/WorkingHoursEditor';
 import { presetSchedule, type WeekSchedule } from '../lib/workingHours';
 import { apiError, mockApi, ok } from './mockApi';
-import { BID, business, hall, HALL_A, LOC } from './fixtures';
+import { BID, booking, business, hall, HALL_A, LOC } from './fixtures';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -98,6 +98,51 @@ describe('OnboardingPage', () => {
     expect(price).not.toHaveAttribute('aria-invalid', 'true');
     await user.click(screen.getByRole('button', { name: 'Ещё зал' }));
     expect(screen.queryByText('Укажите цену')).not.toBeInTheDocument();
+  });
+
+  it('a taken custom link address is reported on step 1, before moving on', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.slugCheck}`]: (req) =>
+        ok({ slug: req.query.get('slug'), valid: true, available: req.query.get('slug') !== 'ipanema-demo' }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<OnboardingPage />);
+    await user.type(screen.getByLabelText(/Название студии/), 'Дубль слага');
+    await user.click(screen.getByRole('button', { name: 'Задать адрес публичной ссылки вручную' }));
+    const slugInput = screen.getByLabelText(/Адрес ссылки/);
+    await user.type(slugInput, 'ipanema-demo');
+    await user.click(screen.getByRole('button', { name: 'Далее' }));
+    expect(await screen.findByText('Адрес /b/ipanema-demo уже занят — выберите другой')).toBeInTheDocument();
+    expect(slugInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByLabelText('Название зала 1')).not.toBeInTheDocument(); // still on step 1
+    expect(api.callsTo('GET', apiPaths.slugCheck)[0]!.query.get('slug')).toBe('ipanema-demo');
+
+    // Editing the address clears the error; a free one lets the wizard continue.
+    await user.clear(slugInput);
+    expect(screen.queryByText(/уже занят/)).not.toBeInTheDocument();
+    await user.type(slugInput, 'dubl-sluga');
+    await user.click(screen.getByRole('button', { name: 'Далее' }));
+    expect(await screen.findByLabelText('Название зала 1')).toBeInTheDocument();
+  });
+
+  it('409 SLUG_TAKEN on «Создать» brings the user back to step 1 with the error on the address field', async () => {
+    mockApi({
+      [`GET ${apiPaths.slugCheck}`]: (req) =>
+        ok({ slug: req.query.get('slug'), valid: true, available: true }),
+      [`POST ${apiPaths.businesses}`]: () => apiError(409, 'SLUG_TAKEN', 'Этот адрес уже занят'),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<OnboardingPage />);
+    await user.type(screen.getByLabelText(/Название студии/), 'Гонка');
+    await user.click(screen.getByRole('button', { name: 'Задать адрес публичной ссылки вручную' }));
+    await user.type(screen.getByLabelText(/Адрес ссылки/), 'race-slug');
+    await user.click(screen.getByRole('button', { name: 'Далее' }));
+    await user.click(await screen.findByRole('button', { name: 'Далее' }));
+    await user.click(await screen.findByRole('button', { name: 'Создать' }));
+
+    expect(await screen.findByText('Адрес /b/race-slug уже занят — выберите другой')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Адрес ссылки/)).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByText('Не удалось завершить настройку')).not.toBeInTheDocument();
   });
 
   it('a retry after a partial failure does not create the business twice', async () => {
@@ -244,6 +289,62 @@ describe('HallEditPage', () => {
     expect(put.intervals).toHaveLength(6);
   });
 
+  it('deactivating a hall with upcoming bookings warns first and saves only after confirmation', async () => {
+    const soon = new Date(Date.now() + 3_600_000);
+    const upcoming = booking({
+      starts_at: soon.toISOString(),
+      ends_at: new Date(soon.getTime() + 3_600_000).toISOString(),
+    });
+    const cancelled = booking({
+      starts_at: upcoming.starts_at,
+      ends_at: upcoming.ends_at,
+      status: 'cancelled',
+    });
+    const api = mockApi({
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.locations(BID)}`]: () => ok({ items: [] }),
+      [`GET ${apiPaths.bookings(BID)}`]: () => ok({ items: [upcoming, cancelled] }),
+      [`PATCH ${apiPaths.hall(BID, HALL_A)}`]: () => ok(hall({ is_active: false })),
+    });
+    const user = userEvent.setup();
+    renderHall(HALL_A);
+    await user.click(await screen.findByLabelText(/Активен/));
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByTestId('deactivate-warning')).toHaveTextContent(
+      'В зале 1 предстоящее бронирование (на 90 дней вперёд) — оно сохранится',
+    );
+    const list = api.callsTo('GET', apiPaths.bookings(BID))[0]!;
+    expect(list.query.get('hall_id')).toBe(HALL_A);
+    expect(api.callsTo('PATCH', apiPaths.hall(BID, HALL_A))).toHaveLength(0);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Отмена' }));
+    expect(api.callsTo('PATCH', apiPaths.hall(BID, HALL_A))).toHaveLength(0);
+
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Выключить и сохранить' }),
+    );
+    await waitFor(() => expect(api.callsTo('PATCH', apiPaths.hall(BID, HALL_A))).toHaveLength(1));
+    expect(api.callsTo('PATCH', apiPaths.hall(BID, HALL_A))[0]!.body).toMatchObject({ is_active: false });
+  });
+
+  it('deactivating a hall without upcoming bookings saves straight away', async () => {
+    const api = mockApi({
+      [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
+      [`GET ${apiPaths.locations(BID)}`]: () => ok({ items: [] }),
+      [`GET ${apiPaths.bookings(BID)}`]: () => ok({ items: [] }),
+      [`PATCH ${apiPaths.hall(BID, HALL_A)}`]: () => ok(hall({ is_active: false })),
+    });
+    const user = userEvent.setup();
+    renderHall(HALL_A);
+    await user.click(await screen.findByLabelText(/Активен/));
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => expect(api.callsTo('PATCH', apiPaths.hall(BID, HALL_A))).toHaveLength(1));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
   it('explains that a hall with bookings cannot be deleted', async () => {
     mockApi({
       [`GET ${apiPaths.halls(BID)}`]: () => ok({ items: [hall()] }),
@@ -298,6 +399,42 @@ describe('LoginPage', () => {
     await user.click(screen.getByRole('button', { name: 'Получить код' }));
     expect(await screen.findByText(/Код отправлен на \+7 999 368-53-97\./)).toBeInTheDocument();
     expect(api.callsTo('POST', apiPaths.otpRequest)).toHaveLength(1);
+  });
+
+  it('a sign-up limit refused at «Получить код» is shown on the phone step, never «Код отправлен»', async () => {
+    mockApi({
+      [`POST ${apiPaths.otpRequest}`]: () =>
+        apiError(429, 'RATE_LIMITED', 'Слишком много новых аккаунтов с этого адреса. Повторите через 57 мин'),
+    });
+    renderLogin('/admin/login');
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/Номер телефона/), '9997293928');
+    await user.click(screen.getByRole('button', { name: 'Получить код' }));
+    expect(await screen.findByText(/Слишком много новых аккаунтов/)).toBeInTheDocument();
+    expect(screen.queryByText(/Код отправлен/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Номер телефона/)).toBeInTheDocument();
+  });
+
+  it('a 429 on verify locks the code input (retyping cannot help); «Изменить номер» starts over', async () => {
+    const api = mockApi({
+      [`POST ${apiPaths.otpRequest}`]: () => ok({ ok: true, dev_code_hint: '0000' }),
+      [`POST ${apiPaths.otpVerify}`]: () =>
+        apiError(429, 'RATE_LIMITED', 'Слишком много новых аккаунтов с этого адреса. Повторите через 57 мин'),
+    });
+    renderLogin('/admin/login');
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/Номер телефона/), '9997293928');
+    await user.click(screen.getByRole('button', { name: 'Получить код' }));
+    const inputs = await screen.findAllByRole('textbox');
+    await user.type(inputs[0]!, '0000');
+    expect(await screen.findByText(/Слишком много новых аккаунтов/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Войти' })).toBeDisabled();
+    for (const input of screen.getAllByRole('textbox')) expect(input).toBeDisabled();
+    expect(api.callsTo('POST', apiPaths.otpVerify)).toHaveLength(1);
+
+    await user.click(screen.getByRole('button', { name: 'Изменить номер' }));
+    expect(screen.getByLabelText(/Номер телефона/)).toBeInTheDocument();
+    expect(screen.queryByText(/Слишком много новых аккаунтов/)).not.toBeInTheDocument();
   });
 
   it('rejects an invalid phone on the client without calling the API', async () => {

@@ -28,6 +28,7 @@ import { getBusiness, ownerOnly } from '../../lib/business-guard';
 import { newApiKey, newWebhookSecret, sha256Hex } from '../../lib/crypto';
 import { errors } from '../../lib/errors';
 import { assertOwnedId } from '../../lib/owned';
+import { withTx } from '../../lib/tx';
 import { webhookUrlProblem } from '../../lib/url-guard';
 import { requireUser } from '../../lib/auth';
 import { toApiKeyDto, toDeliveryDto, toEndpointDto, toInboundEventDto } from './dto';
@@ -314,33 +315,41 @@ export const integrationAdminRoutes: FastifyPluginAsyncZod = async (app) => {
         throw errors.conflict('INVALID_TRANSITION', 'Доставка уже выполнена', { status: current.status });
       }
       const now = app.clock.now();
-      const endpoint = await app.db
-        .selectFrom('integration_endpoints')
-        .select('is_active')
-        .where('id', '=', current.endpoint_id)
-        .where('business_id', '=', business.id)
-        .executeTakeFirstOrThrow();
-      // A fresh retry budget; marked as a replay (X-Webhook-Replay: 1): it may reach the consumer after newer events
-      // of the same booking, which consumers resolve by booking.version. Never while an attempt is in flight — a
-      // second concurrent send would race the first one's outcome.
-      const res = await app.db
-        .updateTable('webhook_deliveries')
-        .set({
-          status: 'pending',
-          // Paused endpoint: parked until it is resumed (then sent right away).
-          next_attempt_at: endpoint.is_active ? now : PAUSED_UNTIL,
-          attempts: 0,
-          last_error: null,
-          replay: true,
-        })
-        .where('id', '=', current.id)
-        .where('business_id', '=', business.id)
-        .where('status', '!=', 'delivered')
-        .where((eb) => eb.or([eb('locked_until', 'is', null), eb('locked_until', '<=', now)]))
-        .executeTakeFirst();
-      if (Number(res.numUpdatedRows) === 0) {
-        throw errors.conflict('IN_FLIGHT', 'Доставка сейчас выполняется, повторите позже');
-      }
+      await withTx(app.db, async (trx) => {
+        // FOR SHARE: a concurrent pause / resume waits for this retry to commit, so its trigger re-parks or
+        // un-parks the row — the is_active read below cannot go stale before the write lands.
+        const endpoint = await trx
+          .selectFrom('integration_endpoints')
+          .select('is_active')
+          .where('id', '=', current.endpoint_id)
+          .where('business_id', '=', business.id)
+          .forShare()
+          .executeTakeFirstOrThrow();
+        // A fresh retry budget; marked as a replay (X-Webhook-Replay: 1): it may reach the consumer after newer
+        // events of the same booking, which consumers resolve by booking.version. Never while an attempt is in
+        // flight — a second concurrent send would race the first one's outcome. The claim is cleared: a worker
+        // whose (expired) lease predates this retry can no longer record its outcome over it.
+        const res = await trx
+          .updateTable('webhook_deliveries')
+          .set({
+            status: 'pending',
+            // Paused endpoint: parked until it is resumed (then sent right away).
+            next_attempt_at: endpoint.is_active ? now : PAUSED_UNTIL,
+            attempts: 0,
+            last_error: null,
+            replay: true,
+            claim_id: null,
+            locked_until: null,
+          })
+          .where('id', '=', current.id)
+          .where('business_id', '=', business.id)
+          .where('status', '!=', 'delivered')
+          .where((eb) => eb.or([eb('locked_until', 'is', null), eb('locked_until', '<=', now)]))
+          .executeTakeFirst();
+        if (Number(res.numUpdatedRows) === 0) {
+          throw errors.conflict('IN_FLIGHT', 'Доставка сейчас выполняется, повторите позже');
+        }
+      });
       const row = await deliveriesQuery(app.db, business.id)
         .where('d.id', '=', current.id)
         .executeTakeFirstOrThrow();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeSlotOptions, nowMinutesFor } from './slotOptions';
+import { computeSlotOptions, nowMinutesFor, startUnavailableReason } from './slotOptions';
 import { booking, hall, HALL_A, HALL_B } from '../test/fixtures';
 
 const MSK = 'Europe/Moscow';
@@ -67,7 +67,7 @@ describe('computeSlotOptions', () => {
         halls,
         value: { hallId: HALL_A, date: FUTURE, start: 600, duration: 60 },
       }).problem,
-    ).toMatch(/недоступно/);
+    ).toBe('Это время занято бронированием 10:00–12:00');
     expect(
       computeSlotOptions({
         ...base,
@@ -114,7 +114,8 @@ describe('computeSlotOptions with touching working-hour intervals', () => {
     expect(r.starts).toContain(12 * 60 + 30);
     expect(r.starts).not.toContain(12 * 60 + 15);
     expect(r.starts.every((s) => (s - 540) % 30 === 0)).toBe(true);
-    expect(r.problem).toBe('Это время недоступно (занято, закрыто или уже прошло)');
+    expect(r.problem).toBe('Начало должно совпадать с сеткой зала: шаг 30 мин от 09:00');
+    expect(r.startProblem?.short).toBe('вне сетки');
   });
 
   it('durations continue across the touching boundary', () => {
@@ -128,6 +129,80 @@ describe('computeSlotOptions with touching working-hour intervals', () => {
     // 11:00 → up to 18:00 = 7 h; before the fix the 09:00–12:15 interval capped it at 1 h
     expect(r.durations.at(-1)).toBe(7 * 60);
     expect(r.problem).toBeNull();
+  });
+});
+
+describe('computeSlotOptions: specific reason for an unavailable start', () => {
+  // Like «Зал А2»: 09:00–13:00 and 14:00–24:00, min 60, step 30 (2030-01-07 is a Monday).
+  const a2 = hall({
+    working_hours: [
+      { weekday: 1, opens_at: '09:00', closes_at: '13:00' },
+      { weekday: 1, opens_at: '14:00', closes_at: '24:00' },
+    ],
+  });
+  const at = (start: number, bookings = [] as ReturnType<typeof booking>[]) =>
+    computeSlotOptions({
+      halls: [a2],
+      value: { hallId: HALL_A, date: FUTURE, start, duration: null },
+      bookings,
+      tz: MSK,
+      now,
+    });
+
+  it('before a break or closing: not enough time for the minimum duration', () => {
+    expect(at(12 * 60 + 30).problem).toBe('До перерыва в 13:00 меньше минимальной длительности (1 ч)');
+    expect(at(12 * 60 + 30).startProblem?.short).toBe('мало времени');
+    expect(at(23 * 60 + 30).problem).toBe('До закрытия в 24:00 меньше минимальной длительности (1 ч)');
+  });
+
+  it('closed, taken by a booking, too close to the next booking, or in the past', () => {
+    expect(at(13 * 60 + 30).problem).toBe('Зал в это время закрыт');
+    expect(at(13 * 60 + 30).startProblem?.short).toBe('закрыто');
+    const b = booking({ starts_at: '2030-01-07T15:00:00Z', ends_at: '2030-01-07T16:00:00Z' }); // 18–19 MSK
+    expect(at(18 * 60, [b]).problem).toBe('Это время занято бронированием 18:00–19:00');
+    expect(at(18 * 60, [b]).startProblem?.short).toBe('занято');
+    expect(at(17 * 60 + 30, [b]).problem).toBe(
+      'До бронирования 18:00–19:00 меньше минимальной длительности (1 ч)',
+    );
+    // Today at 15:00: 14:00 has passed (the hook passes "now" in local minutes for today's date).
+    const open = [
+      { start: 540, end: 780 },
+      { start: 840, end: 1440 },
+    ];
+    expect(startUnavailableReason(a2, 14 * 60, open, [], 15 * 60)).toEqual({
+      short: 'прошло',
+      message: 'Это время уже прошло',
+    });
+  });
+
+  it('a valid start has no start problem', () => {
+    expect(at(14 * 60).startProblem).toBeNull();
+    expect(at(14 * 60).problem).toBeNull();
+  });
+});
+
+describe('durations never exceed a day (server MAX_BOOKING_MINUTES = 1440)', () => {
+  const allDay = [1, 2, 3, 4, 5, 6, 7].map((weekday) => ({ weekday, opens_at: '00:00', closes_at: '24:00' }));
+  it('a hall open around the clock offers at most 24 h from 00:00', () => {
+    const r = computeSlotOptions({
+      halls: [hall({ slot_step_min: 60, working_hours: allDay })],
+      value: { hallId: HALL_A, date: FUTURE, start: 0, duration: null },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    expect(r.durations.at(-1)).toBe(1440);
+    expect(Math.max(...r.durations)).toBeLessThanOrEqual(1440);
+  });
+  it('a late start may still cross midnight, up to 24 h total', () => {
+    const r = computeSlotOptions({
+      halls: [hall({ slot_step_min: 60, working_hours: allDay })],
+      value: { hallId: HALL_A, date: FUTURE, start: 22 * 60, duration: null },
+      bookings: [],
+      tz: MSK,
+      now,
+    });
+    expect(r.durations.at(-1)).toBe(1440);
   });
 });
 

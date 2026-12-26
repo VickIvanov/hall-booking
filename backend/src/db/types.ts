@@ -67,6 +67,13 @@ export interface BusinessesTable {
   updated_at: UpdatedAt;
 }
 
+/** Slugs a business used before: still resolve to it and cannot be claimed by another tenant (migration 004). */
+export interface BusinessSlugHistoryTable {
+  slug: string;
+  business_id: string;
+  created_at: CreatedAt;
+}
+
 export interface BusinessMembersTable {
   business_id: string;
   user_id: string;
@@ -306,6 +313,7 @@ export interface DB {
   rate_limits: RateLimitsTable;
   sessions: SessionsTable;
   businesses: BusinessesTable;
+  business_slug_history: BusinessSlugHistoryTable;
   business_members: BusinessMembersTable;
   locations: LocationsTable;
   halls: HallsTable;

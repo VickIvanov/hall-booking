@@ -26,7 +26,7 @@ import {
 } from '../api/integrations';
 import { notifySuccess } from '../components/notify';
 import { EmptyState, QueryState } from '../components/QueryState';
-import { DELIVERY_STATUS, EVENT_LABEL, shortId } from './labels';
+import { DELIVERY_STATUS, deliveryResponseView, EVENT_LABEL, shortId } from './labels';
 
 export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
   const endpoints = useEndpoints(bid);
@@ -106,45 +106,56 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
           />
         ) : isPhone ? (
           <Stack gap="xs">
-            {(deliveries.data ?? []).map((d) => (
-              <Paper
-                key={d.id}
-                withBorder
-                p="sm"
-                data-testid="delivery-card"
-                style={{ cursor: 'pointer' }}
-                onClick={() => setDetailId(d.id)}
-              >
-                <Group justify="space-between" align="flex-start" wrap="nowrap" gap="xs">
-                  <Stack gap={4} style={{ minWidth: 0 }}>
-                    <Group gap={6}>
-                      <Badge variant="outline" size="sm">
-                        {EVENT_LABEL[d.event_type]}
-                      </Badge>
-                      {statusCell(d)}
-                    </Group>
-                    <Text size="xs" c="dimmed">
-                      {formatDateTime(d.created_at, tz)} · {d.endpoint_name} · бронь{' '}
-                      <Text span ff="monospace" inherit>
-                        {shortId(d.booking_id)}
-                      </Text>{' '}
-                      · попыток: {d.attempts}
-                    </Text>
-                    {d.last_status_code !== null && (
-                      <Text size="xs" c={d.last_status_code < 300 ? 'teal' : 'red'}>
-                        HTTP {d.last_status_code}
+            {(deliveries.data ?? []).map((d) => {
+              const view = deliveryResponseView(d);
+              return (
+                <Paper
+                  key={d.id}
+                  withBorder
+                  p="sm"
+                  data-testid="delivery-card"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setDetailId(d.id)}
+                >
+                  <Group justify="space-between" align="flex-start" wrap="nowrap" gap="xs">
+                    <Stack gap={4} style={{ minWidth: 0 }}>
+                      <Group gap={6}>
+                        <Badge variant="outline" size="sm">
+                          {EVENT_LABEL[d.event_type]}
+                        </Badge>
+                        {statusCell(d)}
+                      </Group>
+                      <Text size="xs" c="dimmed">
+                        {formatDateTime(d.created_at, tz)} · {d.endpoint_name} · бронь{' '}
+                        <Text span ff="monospace" inherit>
+                          {shortId(d.booking_id)}
+                        </Text>{' '}
+                        · попыток: {view.attemptsLabel}
                       </Text>
-                    )}
-                    {d.last_error && (
-                      <Text size="xs" c="red" style={{ overflowWrap: 'anywhere' }}>
-                        {d.last_error}
-                      </Text>
-                    )}
-                  </Stack>
-                  <div onClick={(e) => e.stopPropagation()}>{retryButton(d)}</div>
-                </Group>
-              </Paper>
-            ))}
+                      {view.statusText && (
+                        <Text
+                          size="xs"
+                          c={view.afterManualRetry ? 'dimmed' : d.last_status_code! < 300 ? 'teal' : 'red'}
+                        >
+                          {view.statusText}
+                        </Text>
+                      )}
+                      {view.error && (
+                        <Text size="xs" c="red" style={{ overflowWrap: 'anywhere' }}>
+                          {view.error}
+                        </Text>
+                      )}
+                      {view.hint && (
+                        <Text size="xs" c="dimmed" data-testid="delivery-hint">
+                          {view.hint}
+                        </Text>
+                      )}
+                    </Stack>
+                    <div onClick={(e) => e.stopPropagation()}>{retryButton(d)}</div>
+                  </Group>
+                </Paper>
+              );
+            })}
           </Stack>
         ) : (
           <Table.ScrollContainer minWidth={900}>
@@ -163,6 +174,7 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
               </Table.Thead>
               <Table.Tbody>
                 {(deliveries.data ?? []).map((d) => {
+                  const view = deliveryResponseView(d);
                   return (
                     <Table.Tr key={d.id} style={{ cursor: 'pointer' }} onClick={() => setDetailId(d.id)}>
                       <Table.Td>{formatDateTime(d.created_at, tz)}</Table.Td>
@@ -174,19 +186,32 @@ export function DeliveriesTab({ bid, tz }: { bid: string; tz: string }) {
                       <Table.Td ff="monospace">{shortId(d.booking_id)}</Table.Td>
                       <Table.Td>{d.endpoint_name}</Table.Td>
                       <Table.Td>{statusCell(d)}</Table.Td>
-                      <Table.Td ta="right">{d.attempts}</Table.Td>
-                      <Table.Td maw={220}>
-                        {d.last_status_code !== null && (
-                          <Badge variant="dot" color={d.last_status_code < 300 ? 'teal' : 'red'} size="sm">
-                            HTTP {d.last_status_code}
+                      <Table.Td ta="right" data-testid="delivery-attempts">
+                        {view.attemptsLabel}
+                      </Table.Td>
+                      <Table.Td maw={260} data-testid="delivery-response">
+                        {view.statusText && (
+                          <Badge
+                            variant="dot"
+                            color={
+                              view.afterManualRetry ? 'gray' : d.last_status_code! < 300 ? 'teal' : 'red'
+                            }
+                            size="sm"
+                          >
+                            {view.statusText}
                           </Badge>
                         )}
-                        {d.last_error && (
-                          <Tooltip label={d.last_error} multiline maw={360}>
+                        {view.error && (
+                          <Tooltip label={view.error} multiline maw={360}>
                             <Text size="xs" c="red" truncate>
-                              {d.last_error}
+                              {view.error}
                             </Text>
                           </Tooltip>
+                        )}
+                        {view.hint && (
+                          <Text size="xs" c="dimmed" data-testid="delivery-hint">
+                            {view.hint}
+                          </Text>
                         )}
                       </Table.Td>
                       <Table.Td onClick={(e) => e.stopPropagation()}>{retryButton(d)}</Table.Td>
@@ -235,7 +260,7 @@ function DeliveryDetails({
               <Code>{d.data.event_id}</Code>
             </Text>
             <Text size="sm" c="dimmed">
-              Попыток: {d.data.attempts}
+              Попыток: {deliveryResponseView(d.data).attemptsLabel}
               {d.data.last_attempt_at && ` · последняя ${formatDateTime(d.data.last_attempt_at, tz)}`}
               {d.data.delivered_at && ` · доставлено ${formatDateTime(d.data.delivered_at, tz)}`}
             </Text>

@@ -218,7 +218,13 @@ function Kpis({ totals }: { totals: AnalyticsMetrics }) {
   );
 }
 
-/** Single-series vertical bars with a per-bar tooltip; thin labels every few days. */
+/** Value labels above every bar fit up to this many days; longer periods label only the maximum. */
+const LABEL_ALL_UP_TO = 14;
+
+/**
+ * Single-series vertical bars with a scale (max at the top, 0 at the baseline) and value labels. Details of a day
+ * are shown in a tooltip on hover/focus/touch and, for phones, in a line under the chart after a tap.
+ */
 function DayBars({
   items,
   format,
@@ -230,54 +236,136 @@ function DayBars({
   label: (key: string) => string;
   max?: number;
 }) {
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const top = max ?? Math.max(1, ...items.map((i) => i.value));
+  const peak = Math.max(...items.map((i) => i.value));
   const every = Math.max(1, Math.ceil(items.length / 10));
+  const labelAll = items.length <= LABEL_ALL_UP_TO;
   const H = 140;
+  const LABEL_H = 16;
+  const barArea = H - LABEL_H;
+  const dayTitle = (key: string) => dayjs(key).format('dd, D MMMM');
+  const selected = items.find((i) => i.key === selectedKey) ?? null;
   return (
-    <Box style={{ overflowX: 'auto' }}>
-      <Group
-        gap={2}
-        align="flex-end"
-        wrap="nowrap"
-        h={H}
-        style={{ borderBottom: '1px solid var(--mantine-color-gray-3)', minWidth: items.length * 10 }}
-      >
-        {items.map((i) => (
-          <Tooltip
-            key={i.key}
-            label={
-              <Stack gap={0}>
-                <Text size="xs" fw={600}>
-                  {dayjs(i.key).format('dd, D MMMM')}
-                </Text>
-                <Text size="xs">{format(i.value)}</Text>
-                <Text size="xs">бронирований: {i.m.bookings_count}</Text>
-              </Stack>
-            }
-          >
-            <Box
-              style={{ flex: 1, height: '100%', display: 'flex', alignItems: 'flex-end', cursor: 'default' }}
-              data-testid="day-bar"
-            >
-              <Box
-                w="100%"
-                style={{
-                  height: `${Math.max(i.value > 0 ? 2 : 0, (i.value / top) * (H - 4))}px`,
-                  background: 'var(--mantine-color-indigo-5)',
-                  borderRadius: '4px 4px 0 0',
-                }}
-              />
-            </Box>
-          </Tooltip>
-        ))}
-      </Group>
-      <Group gap={2} wrap="nowrap" style={{ minWidth: items.length * 10 }}>
-        {items.map((i, idx) => (
-          <Text key={i.key} size="10px" c="dimmed" ta="center" style={{ flex: 1, whiteSpace: 'nowrap' }}>
-            {idx % every === 0 ? label(i.key) : ''}
+    <Box>
+      <Group gap="xs" wrap="nowrap" align="stretch">
+        <Stack
+          justify="space-between"
+          gap={0}
+          h={H}
+          pt={LABEL_H - 6}
+          data-testid="day-bars-axis"
+          style={{ flexShrink: 0 }}
+        >
+          <Text size="10px" c="dimmed" ta="right">
+            {format(top)}
           </Text>
-        ))}
+          <Text size="10px" c="dimmed" ta="right">
+            {format(0)}
+          </Text>
+        </Stack>
+        <Box style={{ overflowX: 'auto', flex: 1 }}>
+          <Group
+            gap={2}
+            align="flex-end"
+            wrap="nowrap"
+            h={H}
+            style={{
+              borderBottom: '1px solid var(--mantine-color-gray-3)',
+              // Top gridline at the scale maximum.
+              backgroundImage: `linear-gradient(var(--mantine-color-gray-2), var(--mantine-color-gray-2))`,
+              backgroundSize: `100% 1px`,
+              backgroundPosition: `0 ${LABEL_H}px`,
+              backgroundRepeat: 'no-repeat',
+              minWidth: items.length * (labelAll ? 28 : 10),
+            }}
+          >
+            {items.map((i) => {
+              const showValue = i.value > 0 && (labelAll || i.value === peak);
+              const details = `${dayTitle(i.key)}: ${format(i.value)}, бронирований: ${i.m.bookings_count}`;
+              return (
+                <Tooltip
+                  key={i.key}
+                  events={{ hover: true, focus: true, touch: true }}
+                  label={
+                    <Stack gap={0}>
+                      <Text size="xs" fw={600}>
+                        {dayTitle(i.key)}
+                      </Text>
+                      <Text size="xs">{format(i.value)}</Text>
+                      <Text size="xs">бронирований: {i.m.bookings_count}</Text>
+                    </Stack>
+                  }
+                >
+                  <Box
+                    role="button"
+                    tabIndex={0}
+                    aria-label={details}
+                    aria-pressed={selectedKey === i.key}
+                    onClick={() => setSelectedKey((k) => (k === i.key ? null : i.key))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedKey((k) => (k === i.key ? null : i.key));
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      height: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'flex-end',
+                      alignItems: 'center',
+                      cursor: 'pointer',
+                      outlineOffset: 1,
+                      background: selectedKey === i.key ? 'var(--mantine-color-indigo-0)' : undefined,
+                    }}
+                    data-testid="day-bar"
+                  >
+                    {showValue && (
+                      <Text
+                        size="9px"
+                        c="dimmed"
+                        lh={`${LABEL_H}px`}
+                        style={{ whiteSpace: 'nowrap' }}
+                        data-testid="day-bar-value"
+                      >
+                        {format(i.value)}
+                      </Text>
+                    )}
+                    <Box
+                      w="100%"
+                      style={{
+                        height: `${Math.max(i.value > 0 ? 2 : 0, Math.min(1, i.value / top) * (barArea - 2))}px`,
+                        background: 'var(--mantine-color-indigo-5)',
+                        borderRadius: '4px 4px 0 0',
+                      }}
+                    />
+                  </Box>
+                </Tooltip>
+              );
+            })}
+          </Group>
+          <Group gap={2} wrap="nowrap" style={{ minWidth: items.length * (labelAll ? 28 : 10) }}>
+            {items.map((i, idx) => (
+              <Text key={i.key} size="10px" c="dimmed" ta="center" style={{ flex: 1, whiteSpace: 'nowrap' }}>
+                {idx % every === 0 ? label(i.key) : ''}
+              </Text>
+            ))}
+          </Group>
+        </Box>
       </Group>
+      <Text
+        size="xs"
+        mt={4}
+        c={selected ? undefined : 'dimmed'}
+        data-testid="day-bar-details"
+        aria-live="polite"
+      >
+        {selected
+          ? `${dayTitle(selected.key)}: ${format(selected.value)} · бронирований: ${selected.m.bookings_count}`
+          : 'Нажмите на столбец, чтобы увидеть значение за день'}
+      </Text>
     </Box>
   );
 }
