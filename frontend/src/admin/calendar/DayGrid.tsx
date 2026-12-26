@@ -89,13 +89,17 @@ export function DayGrid({
 
   // Open at the current time (today) or at the typical opening hour, not at the top of a 24h window
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const firstOpenings = model.columns.map((c) => c.open[0]?.start).filter((m): m is number => m !== undefined && m > 0);
+  const firstOpenings = model.columns
+    .map((c) => c.open[0]?.start)
+    .filter((m): m is number => m !== undefined && m > 0);
   const typicalOpening = firstOpenings.length ? Math.min(...firstOpenings) : model.window.start;
   const focusMin = nowMin !== null && Number.isFinite(nowMin) ? nowMin - 60 : typicalOpening;
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el || typeof el.scrollTo !== 'function') return;
-    el.scrollTo({ top: Math.max(0, (Math.max(focusMin, model.window.start) - model.window.start) * pxPerMin) });
+    el.scrollTo({
+      top: Math.max(0, (Math.max(focusMin, model.window.start) - model.window.start) * pxPerMin),
+    });
     // only when the day or its shape changes, not on every clock tick
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date, model.window.start, typicalOpening]);
