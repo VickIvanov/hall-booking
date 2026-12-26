@@ -180,6 +180,12 @@ test('admin: register → onboarding with 2 halls → hours → price rules → 
   await block.click();
   const drawer = page.getByRole('dialog', { name: 'Бронирование' });
   await expect(drawer).toContainText(rub(3500));
+  // At 1280 px the action labels are shown in full (they used to be clipped to «Перенест» / «Подтверд»).
+  const clipped = await drawer
+    .getByTestId('booking-actions')
+    .locator('.mantine-Button-label')
+    .evaluateAll((els) => els.filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent));
+  expect(clipped).toEqual([]);
   await drawer.getByRole('button', { name: 'Перенести' }).click();
   await drawer.getByRole('textbox', { name: 'Начало' }).click();
   await page.getByRole('option', { name: '20:00', exact: true }).click();
